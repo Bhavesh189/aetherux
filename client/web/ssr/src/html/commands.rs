@@ -1455,13 +1455,66 @@ pub(in crate::html) fn extract_single_command_js_inner(
         } else {
             crate::js::quote(p.dialog_title().to_str().unwrap_or(""))
         };
-        Some(format!(
-            "((window.Aether?.isCurrentRouteTrusted?.() || (navigator.userActivation ? Boolean(navigator.userActivation.isActive) : true)) && navigator.share?.({{ title: {}, text: {}, url: {}, dialogTitle: {} }}))",
-            title_js,
-            text_js,
-            url_js,
-            dialog_title_js
-        ))
+        if p.files().is_empty() {
+            Some(format!(
+                "((window.Aether?.isCurrentRouteTrusted?.() || (navigator.userActivation ? Boolean(navigator.userActivation.isActive) : true)) && navigator.share?.({{ title: {}, text: {}, url: {}, dialogTitle: {} }}))",
+                title_js,
+                text_js,
+                url_js,
+                dialog_title_js
+            ))
+        } else {
+            let mut files_js = Vec::with_capacity(p.files().len());
+            for f in p.files().iter() {
+                let fn_js = if f.has_filename_expr() {
+                    format!(
+                        "String(({}) ?? '')",
+                        crate::expr::proto_ast_to_js_body(&f.filename_expr())
+                    )
+                } else {
+                    crate::js::quote(f.filename().to_str().unwrap_or(""))
+                };
+                let mime_js = if f.has_mime_type_expr() {
+                    format!(
+                        "String(({}) ?? '')",
+                        crate::expr::proto_ast_to_js_body(&f.mime_type_expr())
+                    )
+                } else {
+                    crate::js::quote(f.mime_type().to_str().unwrap_or(""))
+                };
+                let mut fields = vec![format!("filename: {fn_js}"), format!("mimeType: {mime_js}")];
+                if f.has_data_expr() {
+                    fields.push(format!(
+                        "data: String(({}) ?? '')",
+                        crate::expr::proto_ast_to_js_body(&f.data_expr())
+                    ));
+                } else if !f.data().is_empty() {
+                    fields.push(format!("data: {}", crate::js::quote(&base64_standard(f.data()))));
+                }
+                if f.has_url_expr() {
+                    fields.push(format!(
+                        "url: String(({}) ?? '')",
+                        crate::expr::proto_ast_to_js_body(&f.url_expr())
+                    ));
+                } else if !f.url().is_empty() {
+                    fields
+                        .push(format!("url: {}", crate::js::quote(f.url().to_str().unwrap_or(""))));
+                }
+                files_js.push(format!("{{ {} }}", fields.join(", ")));
+            }
+            Some(format!(
+                "((window.Aether?.isCurrentRouteTrusted?.() || (navigator.userActivation ? Boolean(navigator.userActivation.isActive) : true)) && (window.Aether?.share ? window.Aether.share({{ title: {}, text: {}, url: {}, dialogTitle: {}, files: [{}] }}) : navigator.share?.({{ title: {}, text: {}, url: {}, dialogTitle: {} }})))",
+                title_js,
+                text_js,
+                url_js,
+                dialog_title_js,
+                files_js.join(", "),
+                title_js,
+                text_js,
+                url_js,
+                dialog_title_js
+            ))
+        }
     } else if t == layout_rust_proto::CommandType::Camera {
         let p = cmd.camera_params();
         let method = match p.action() {
