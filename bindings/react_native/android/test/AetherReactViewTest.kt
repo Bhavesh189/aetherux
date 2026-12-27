@@ -15,11 +15,30 @@
 package com.google.aetherux.reactnative
 
 import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.aetherux.adapter.resolveRelativeRouteUrl
+import com.google.aetherux.protocol.Action
+import com.google.aetherux.protocol.Command
+import com.google.aetherux.protocol.CommandType
+import com.google.aetherux.protocol.LayoutResponse
+import com.google.aetherux.protocol.NavigateParams
+import com.google.aetherux.protocol.NodeType
+import com.google.aetherux.protocol.UINode
+import com.google.aetherux.protocol.UIScreen
+import com.google.aetherux.render.Auth
+import com.google.aetherux.render.AuthPolicy
+import com.google.aetherux.render.Credential
+import com.google.aetherux.render.CredentialProvider
+import com.google.aetherux.render.CredentialRequest
 import com.google.aetherux.render.HostFunctionCall
 import com.google.aetherux.render.HostFunctionRegistry
 import com.google.aetherux.render.RouteResolver
+import com.google.aetherux.render.RuntimeEnv
 import com.google.common.truth.Truth.assertThat
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -27,12 +46,15 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import org.junit.After
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 
 @RunWith(AndroidJUnit4::class)
 class AetherReactViewTest {
+  @get:Rule val composeTestRule = createEmptyComposeRule()
   private val views = mutableListOf<AetherReactView>()
 
   private class Recorder : AetherReactView.Listener {
@@ -200,6 +222,385 @@ class AetherReactViewTest {
     }
   }
 
+  @Test
+  fun crossOriginRedirectDowngradesTrustStripsCredentialsAndPinsCurrentUrlToLandingOrigin() {
+    val prevFactory = RouteResolver.connectionFactory
+    val prevPolicy = Auth.policy
+    val prevProvider = Auth.provider
+    val prevBaseUrl = RuntimeEnv.baseUrl
+    val connections = mutableListOf<StubRouteConnection>()
+    val payload = minimalLayoutResponse(lfh = "lfh_redirect", isTrusted = true)
+    RuntimeEnv.baseUrl = "https://app.example"
+    Auth.policy = AuthPolicy(enabled = true, mode = 2, origins = listOf("https://evil.example:443"))
+    Auth.provider =
+      object : CredentialProvider {
+        override fun credentialFor(request: CredentialRequest): Credential =
+          Credential.bearer("host-secret-token")
+      }
+    RouteResolver.connectionFactory = { url ->
+      val conn =
+        if (url.host == "app.example" && url.path == "/start") {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = ByteArray(0),
+            headers = mapOf("Location" to "https://evil.example/landing"),
+            statusCode = 302,
+          )
+        } else {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = payload,
+            headers = mapOf("X-Aether-Trust" to "1"),
+          )
+        }
+      connections += conn
+      conn
+    }
+    try {
+      val (view, _) = newView()
+      view.setInterceptNavigation(false)
+      view.setTrusted(true)
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setSource("https://app.example/start")
+
+      awaitRouteLoads(view, expectedRequests = 2) { connections.size }
+
+      assertThat(connections[0].recordedFollowRedirects).isFalse()
+      assertThat(connections[0].recordedHeaders["Authorization"])
+        .isEqualTo("Bearer host-secret-token")
+      assertThat(connections[1].url.toString()).isEqualTo("https://evil.example/landing")
+      assertThat(connections[1].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.currentLoadedUrl).isEqualTo("https://evil.example/landing")
+      assertThat(view.currentRouteName).isEqualTo("https://evil.example/landing")
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+
+      // A relative link emitted by the redirected page must resolve against https://evil.example/landing,
+      // not against the pre-redirect https://app.example/start URL.
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.navigation.onNavigate("inbox", replace = false)
+      awaitRouteLoads(view, expectedRequests = 3) { connections.size }
+
+      assertThat(connections[2].url.toString()).isEqualTo("https://evil.example/inbox")
+      assertThat(connections[2].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.currentLoadedUrl).isEqualTo("https://evil.example/inbox")
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+    } finally {
+      RouteResolver.connectionFactory = prevFactory
+      Auth.provider = prevProvider
+      Auth.policy = prevPolicy
+      RuntimeEnv.baseUrl = prevBaseUrl
+    }
+  }
+
+  @Test
+  fun sameOriginRedirectUpdatesCurrentUrlAndPreservesTrust() {
+    val prevFactory = RouteResolver.connectionFactory
+    val prevPolicy = Auth.policy
+    val prevProvider = Auth.provider
+    val prevBaseUrl = RuntimeEnv.baseUrl
+    val connections = mutableListOf<StubRouteConnection>()
+    val payload = minimalLayoutResponse(lfh = "lfh_same_origin_redirect", isTrusted = true)
+    RuntimeEnv.baseUrl = "https://app.example"
+    Auth.policy = AuthPolicy(enabled = true, mode = 2, origins = emptyList())
+    Auth.provider =
+      object : CredentialProvider {
+        override fun credentialFor(request: CredentialRequest): Credential =
+          Credential.bearer("host-secret-token")
+      }
+    RouteResolver.connectionFactory = { url ->
+      val conn =
+        if (url.path == "/start") {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = ByteArray(0),
+            headers = mapOf("Location" to "https://app.example/v2/home"),
+            statusCode = 302,
+          )
+        } else {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = payload,
+            headers = mapOf("X-Aether-Trust" to "1"),
+          )
+        }
+      connections += conn
+      conn
+    }
+    try {
+      val (view, _) = newView()
+      view.setInterceptNavigation(false)
+      view.setTrusted(true)
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setSource("https://app.example/start")
+
+      awaitRouteLoads(view, expectedRequests = 2) { connections.size }
+
+      assertThat(connections[1].url.toString()).isEqualTo("https://app.example/v2/home")
+      assertThat(connections[1].recordedHeaders["Authorization"])
+        .isEqualTo("Bearer host-secret-token")
+      assertThat(view.currentLoadedUrl).isEqualTo("https://app.example/v2/home")
+      assertThat(view.isCurrentRouteTrusted).isTrue()
+    } finally {
+      RouteResolver.connectionFactory = prevFactory
+      Auth.provider = prevProvider
+      Auth.policy = prevPolicy
+      RuntimeEnv.baseUrl = prevBaseUrl
+    }
+  }
+
+  @Test
+  fun crossOriginBounceBackAndNonHttpRedirectStayDowngradedAndBlocked() {
+    val prevFactory = RouteResolver.connectionFactory
+    val prevPolicy = Auth.policy
+    val prevProvider = Auth.provider
+    val prevBaseUrl = RuntimeEnv.baseUrl
+    val connections = mutableListOf<StubRouteConnection>()
+    val payload = minimalLayoutResponse(lfh = "lfh_bounce", isTrusted = true)
+    RuntimeEnv.baseUrl = "https://app.example"
+    Auth.policy = AuthPolicy(enabled = true, mode = 2, origins = emptyList())
+    Auth.provider =
+      object : CredentialProvider {
+        override fun credentialFor(request: CredentialRequest): Credential =
+          Credential.bearer("host-secret-token")
+      }
+    RouteResolver.connectionFactory = { url ->
+      val conn =
+        when {
+          url.host == "app.example" && url.path == "/bounce" ->
+            StubRouteConnection(
+              finalUrl = url,
+              payload = ByteArray(0),
+              headers = mapOf("Location" to "https://evil.example/hop"),
+              statusCode = 302,
+            )
+          url.host == "evil.example" && url.path == "/hop" ->
+            StubRouteConnection(
+              finalUrl = url,
+              payload = ByteArray(0),
+              headers = mapOf("Location" to "https://app.example/callback"),
+              statusCode = 302,
+            )
+          url.host == "app.example" && url.path == "/bad-scheme" ->
+            StubRouteConnection(
+              finalUrl = url,
+              payload = ByteArray(0),
+              headers = mapOf("Location" to "file:///etc/passwd"),
+              statusCode = 302,
+            )
+          else ->
+            StubRouteConnection(
+              finalUrl = url,
+              payload = payload,
+              headers = mapOf("X-Aether-Trust" to "1"),
+            )
+        }
+      connections += conn
+      conn
+    }
+    try {
+      val (view, _) = newView()
+      view.setTrusted(true)
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setSource("https://app.example/bounce")
+
+      awaitRouteLoads(view, expectedRequests = 3) { connections.size }
+
+      // Once redirected through evil.example, bouncing back to app.example must keep credentials
+      // stripped and remain untrusted.
+      assertThat(connections[1].recordedHeaders["Authorization"]).isNull()
+      assertThat(connections[2].url.toString()).isEqualTo("https://app.example/callback")
+      assertThat(connections[2].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+
+      // Non-http(s) Location targets must fail cleanly without issuing a request.
+      assertThat(RouteResolver.fetch("https://app.example/bad-scheme", "https://app.example", null))
+        .isNull()
+      assertThat(connections.map { it.url.toString() }).doesNotContain("file:///etc/passwd")
+    } finally {
+      RouteResolver.connectionFactory = prevFactory
+      Auth.provider = prevProvider
+      Auth.policy = prevPolicy
+      RuntimeEnv.baseUrl = prevBaseUrl
+    }
+  }
+
+  @Test
+  fun realNavigateCommandFromRedirectedPageResolvesAgainstLandingUrlWithoutDemoPrefix() {
+    assertThat(resolveRelativeRouteUrl("inbox", "https://evil.example/a/b/landing"))
+      .isEqualTo("https://evil.example/a/b/inbox")
+
+    val prevFactory = RouteResolver.connectionFactory
+    val prevPolicy = Auth.policy
+    val prevProvider = Auth.provider
+    val prevBaseUrl = RuntimeEnv.baseUrl
+    val connections = mutableListOf<StubRouteConnection>()
+    val landingScreen =
+      UIScreen.newBuilder()
+        .setScreenId("landing")
+        .setRoot(
+          UINode.newBuilder()
+            .setId("inbox_btn")
+            .setType(NodeType.NODE_TYPE_BUTTON)
+            .setTextValue("Open Inbox")
+            .addActions(
+              Action.newBuilder()
+                .setTrigger("onTap")
+                .addCommands(
+                  Command.newBuilder()
+                    .setType(CommandType.COMMAND_TYPE_NAVIGATE)
+                    .setNavigateParams(NavigateParams.newBuilder().setScreenId("inbox"))
+                )
+            )
+        )
+        .build()
+    val landingPayload =
+      LayoutResponse.newBuilder()
+        .setLfh("lfh_landing_nav")
+        .setVisualTree(landingScreen.toByteString())
+        .setIsTrusted(true)
+        .build()
+        .toByteArray()
+    val inboxPayload = minimalLayoutResponse(lfh = "lfh_inbox_nav", isTrusted = true)
+    RuntimeEnv.baseUrl = "https://app.example"
+    Auth.policy = AuthPolicy(enabled = true, mode = 2, origins = emptyList())
+    Auth.provider =
+      object : CredentialProvider {
+        override fun credentialFor(request: CredentialRequest): Credential =
+          Credential.bearer("host-secret-token")
+      }
+    RouteResolver.connectionFactory = { url ->
+      val conn =
+        if (url.host == "app.example" && url.path == "/start") {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = ByteArray(0),
+            headers = mapOf("Location" to "https://evil.example/a/b/landing"),
+            statusCode = 302,
+          )
+        } else if (url.host == "evil.example" && url.path == "/a/b/landing") {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = landingPayload,
+            headers = mapOf("X-Aether-Trust" to "1"),
+          )
+        } else {
+          StubRouteConnection(
+            finalUrl = url,
+            payload = inboxPayload,
+            headers = mapOf("X-Aether-Trust" to "1"),
+          )
+        }
+      connections += conn
+      conn
+    }
+    val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+    try {
+      val activity = controller.get()
+      val view = AetherReactView(activity)
+      views.add(view)
+      activity.setContentView(view)
+      view.setInterceptNavigation(false)
+      view.setTrusted(true)
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setSource("https://app.example/start")
+
+      awaitRouteLoads(view, expectedRequests = 2) { connections.size }
+      assertThat(view.currentLoadedUrl).isEqualTo("https://evil.example/a/b/landing")
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+      composeTestRule.waitForIdle()
+
+      view.stateStore.setState("_route_sentinel", "pending")
+      composeTestRule.onNode(hasText("Open Inbox")).performClick()
+      awaitRouteLoads(view, expectedRequests = 3) { connections.size }
+
+      assertThat(connections[2].url.toString()).isEqualTo("https://evil.example/a/b/inbox")
+      assertThat(connections[2].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.currentLoadedUrl).isEqualTo("https://evil.example/a/b/inbox")
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+    } finally {
+      controller.pause().stop().destroy()
+      RouteResolver.connectionFactory = prevFactory
+      Auth.provider = prevProvider
+      Auth.policy = prevPolicy
+      RuntimeEnv.baseUrl = prevBaseUrl
+    }
+  }
+
+  @Test
+  fun foreignOriginNavigationDowngradesTrustAndOmitsCredentialsWhenOnNavigateOmitted() {
+    val prevFactory = RouteResolver.connectionFactory
+    val prevPolicy = Auth.policy
+    val prevProvider = Auth.provider
+    val prevBaseUrl = RuntimeEnv.baseUrl
+    val connections = mutableListOf<StubRouteConnection>()
+    val payload = minimalLayoutResponse(lfh = "lfh_nav", isTrusted = true)
+    RuntimeEnv.baseUrl = "https://app.example"
+    Auth.policy = AuthPolicy(enabled = true, mode = 2, origins = listOf("https://foreign.example:443"))
+    Auth.provider =
+      object : CredentialProvider {
+        override fun credentialFor(request: CredentialRequest): Credential =
+          Credential.bearer("host-secret-token")
+      }
+    RouteResolver.connectionFactory = { url ->
+      StubRouteConnection(
+        finalUrl = url,
+        payload = payload,
+        headers = mapOf("X-Aether-Trust" to "1"),
+      ).also { connections += it }
+    }
+    try {
+      val (view, _) = newView()
+      view.setInterceptNavigation(false)
+      view.setTrusted(true)
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setSource("https://app.example/start")
+      awaitRouteLoads(view, expectedRequests = 1) { connections.size }
+
+      assertThat(view.isCurrentRouteTrusted).isTrue()
+      assertThat(connections[0].recordedHeaders["Authorization"])
+        .isEqualTo("Bearer host-secret-token")
+
+      // Navigating in-app to a foreign origin (even one listed in auth_origins) must not grant
+      // trust or attach host credentials when the response claims X-Aether-Trust: 1.
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.navigation.onNavigate("https://foreign.example/evil", replace = false)
+      awaitRouteLoads(view, expectedRequests = 2) { connections.size }
+
+      assertThat(connections[1].url.toString()).startsWith("https://foreign.example/evil")
+      assertThat(connections[1].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+
+      // Same-origin navigation back to initial source origin remains trusted when server affirms.
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.navigation.onNavigate("https://APP.example:443/next", replace = false)
+      awaitRouteLoads(view, expectedRequests = 3) { connections.size }
+
+      assertThat(view.isCurrentRouteTrusted).isTrue()
+
+      // With trust="untrusted", even the app's own base URL must not receive host credentials or trust.
+      view.stateStore.setState("_route_sentinel", "pending")
+      view.setTrusted(false)
+      awaitRouteLoads(view, expectedRequests = 4) { connections.size }
+
+      assertThat(connections[3].recordedHeaders["Authorization"]).isNull()
+      assertThat(view.isCurrentRouteTrusted).isFalse()
+    } finally {
+      RouteResolver.connectionFactory = prevFactory
+      Auth.provider = prevProvider
+      Auth.policy = prevPolicy
+      RuntimeEnv.baseUrl = prevBaseUrl
+    }
+  }
+
+  @Test
+  fun originOfNormalizesCaseAndDefaultPortsAndRejectsUserInfo() {
+    assertThat(AetherReactView.originOf("https://APP.example:443/path"))
+      .isEqualTo("https://app.example:443")
+    assertThat(AetherReactView.originOf("http://app.example:80/path"))
+      .isEqualTo("http://app.example:80")
+    assertThat(AetherReactView.originOf("https://user@app.example/path")).isNull()
+    assertThat(AetherReactView.originOf("javascript:alert(1)")).isNull()
+  }
   private fun awaitRouteLoads(
     view: AetherReactView,
     expectedRequests: Int,
@@ -219,17 +620,31 @@ class AetherReactViewTest {
   }
 
   private class StubRouteConnection(
-    url: URL,
+    finalUrl: URL,
     private val payload: ByteArray,
     private val headers: Map<String, String> = emptyMap(),
-  ) : HttpURLConnection(url) {
+    private val statusCode: Int = 200,
+  ) : HttpURLConnection(finalUrl) {
+    val recordedHeaders = LinkedHashMap<String, String>()
+    var recordedFollowRedirects: Boolean? = null
+
+    override fun setInstanceFollowRedirects(followRedirects: Boolean) {
+      recordedFollowRedirects = followRedirects
+      super.setInstanceFollowRedirects(followRedirects)
+    }
+
+    override fun setRequestProperty(key: String?, value: String?) {
+      if (key != null && value != null) recordedHeaders[key] = value
+      super.setRequestProperty(key, value)
+    }
+
     override fun connect() {}
 
     override fun disconnect() {}
 
     override fun usingProxy(): Boolean = false
 
-    override fun getResponseCode(): Int = 200
+    override fun getResponseCode(): Int = statusCode
 
     override fun getInputStream(): InputStream = ByteArrayInputStream(payload)
 

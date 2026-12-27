@@ -55,11 +55,17 @@ public final class AetherHostBridge: NSObject {
   private lazy var navigation = ReactNativeNavigation(owner: self)
 
   private var source = ""
+  private var sourceOrigin: String?
   private var currentURL = ""
   private var trusted = false
   private var interceptNavigation = false
   private var watchKeys: Set<String> = []
   fileprivate private(set) var hostFunctions: Set<String> = []
+  internal var currentRouteTrust: RouteTrust { routeTrust }
+  internal var currentLoadedURL: String { currentURL }
+  internal var stateStoreForTesting: StateStore { stateStore }
+  internal var navigationForTesting: NavigationListener { navigation }
+  internal var surfaceRouterCurrentRouteForTesting: String? { router.currentRoute }
   /// The last value written from JavaScript per key, so the write's own echo isn't reported.
   private var written: [String: String] = [:]
   private var loadTask: Task<Void, Never>?
@@ -69,6 +75,7 @@ public final class AetherHostBridge: NSObject {
   @objc public override init() {
     super.init()
     hostingController.view.backgroundColor = .clear
+    RouterRegistry.shared.register(router, for: stateStore)
     changes = StateChangeDrain.drain(for: stateStore).events
       .receive(on: DispatchQueue.main)
       .sink { [weak self] event in
@@ -91,6 +98,9 @@ public final class AetherHostBridge: NSObject {
   @objc public func setSource(_ url: String) {
     guard url != source else { return }
     source = url
+    sourceOrigin = Self.origin(of: url)
+    currentURL = ""
+    router.clear()
     load(url)
   }
 
@@ -141,6 +151,7 @@ public final class AetherHostBridge: NSObject {
     closed = true
     loadTask?.cancel()
     changes = nil
+    RouterRegistry.shared.unregister(stateStore)
     ReactNativeHostCalls.shared.detach(self)
     hostingController.rootView = AnyView(EmptyView())
     hostingController.willMove(toParent: nil)
@@ -159,11 +170,24 @@ public final class AetherHostBridge: NSObject {
 
   fileprivate func navigate(to url: String, replace: Bool) {
     guard !closed else { return }
+    let base = currentURL.isEmpty ? source : currentURL
+    let resolved = Self.resolve(url, against: base)
     if interceptNavigation {
-      onNavigate?(url, replace)
+      onNavigate?(resolved, replace)
     } else {
-      load(Self.resolve(url, against: currentURL))
+      load(resolved)
     }
+  }
+
+  fileprivate func pop() {
+    guard !closed else { return }
+    if interceptNavigation {
+      onNavigate?("back", false)
+    }
+  }
+
+  internal func navigateForTesting(url: String, replace: Bool = false) {
+    navigate(to: url, replace: replace)
   }
 
   private func reapplyWrittenState() {
@@ -179,30 +203,78 @@ public final class AetherHostBridge: NSObject {
     }
   }
 
+  nonisolated private static let untrustedURLSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpShouldSetCookies = false
+    config.httpCookieAcceptPolicy = .never
+    config.urlCache = nil
+    return URLSession(configuration: config)
+  }()
+
+  /// Test seam for `URLSession` injection, matching `urlSessionForServerActions`.
+  nonisolated(unsafe) internal static var urlSessionOverrideForTesting: URLSession?
+
+  nonisolated static func urlSession(trusted: Bool) -> URLSession {
+    if let override = urlSessionOverrideForTesting {
+      return override
+    }
+    return trusted ? URLSession.shared : untrustedURLSession
+  }
+
+  nonisolated static func origin(of url: String) -> String? {
+    guard let parsed = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+      return nil
+    }
+    return aetherOrigin(of: parsed)
+  }
+
   private func load(_ url: String) {
     loadTask?.cancel()
-    guard let target = URL(string: url), target.scheme == "https" || target.scheme == "http" else {
+    guard let target = URL(string: url),
+      let targetScheme = target.scheme?.lowercased(),
+      targetScheme == "https" || targetScheme == "http"
+    else {
       if !url.isEmpty { onLoadError?("Can't load \(url): not an http(s) URL") }
       return
     }
-    let trustedLoad = trusted
-    let request = Self.layoutRequest(for: target)
+    let pinnedOrigin = sourceOrigin
+    let targetOrigin = aetherOrigin(of: target)
+    let trustedLoad = trusted && pinnedOrigin != nil && targetOrigin == pinnedOrigin
+    var request = Self.layoutRequest(for: target)
+    if !trustedLoad {
+      request.httpShouldHandleCookies = false
+    }
+    let session = Self.urlSession(trusted: trustedLoad)
+    let redirectDelegate = CrossOriginRedirectDelegate(pinnedOrigin: trustedLoad ? pinnedOrigin : nil)
     loadTask = Task { [weak self] in
       do {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: redirectDelegate)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
           !data.isEmpty
         else {
           throw URLError(.badServerResponse)
         }
         await NativeAssetFetcher.fetchMissing(for: data)
-        // The server decides, capped by the host: trusted only when the app allows it and the
-        // response says so.
-        let routeTrusted = trustedLoad && Self.serverTrusts(http: http, layoutBytes: data)
+        // Trust stays pinned to `sourceOrigin`: only responses whose final post-redirect URL
+        // shares `sourceOrigin` and whose server affirms trust may run trusted. Carry the
+        // post-redirect final URL into `currentURL` / `currentRoute` so relative navigation from a
+        // redirected page resolves against the actual landing origin instead of `sourceOrigin`.
+        let finalURL = http.url ?? target
+        let redirected = http.url != nil && http.url != request.url
+        let appliedURL = redirected ? finalURL.absoluteString : url
+        let finalScheme = finalURL.scheme?.lowercased()
+        let appliedRoute =
+          (finalScheme == "http" || finalScheme == "https")
+          ? appliedURL : (redirected ? finalURL.path : target.path)
+        let finalOrigin = aetherOrigin(of: finalURL)
+        let sameAsPinned =
+          pinnedOrigin != nil && finalOrigin == pinnedOrigin && !redirectDelegate.leftPinnedOrigin
+        let routeTrusted =
+          trustedLoad && sameAsPinned && Self.serverTrusts(http: http, layoutBytes: data)
         guard let self, !Task.isCancelled, !self.closed else { return }
         try self.apply(
-          layoutBytes: data, url: url,
-          trust: RouteTrust(isTrusted: routeTrusted, currentRoute: target.path))
+          layoutBytes: data, url: appliedURL,
+          trust: RouteTrust(isTrusted: routeTrusted, currentRoute: appliedRoute))
       } catch is CancellationError {
         return
       } catch let error as URLError where error.code == .cancelled {
@@ -224,6 +296,7 @@ public final class AetherHostBridge: NSObject {
         layoutCache: nil, namespace: leaveNs, trust: routeTrust)
     }
     _ = stateStore.resetRouteState()
+    router.clear()
     reapplyWrittenState()
     // Registered before the layout is applied, so its initial bindings evaluate under it.
     RouteTrustRegistry.shared.register(trust, for: stateStore)
@@ -312,9 +385,10 @@ public final class AetherHostBridge: NSObject {
   }
 
   nonisolated static func resolve(_ url: String, against base: String) -> String {
-    guard !base.isEmpty, let baseURL = URL(string: base),
-      let resolved = URL(string: url, relativeTo: baseURL)
-    else { return url }
+    let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !base.isEmpty, let baseURL = URL(string: base),
+      let resolved = URL(string: trimmed, relativeTo: baseURL)
+    else { return trimmed.isEmpty ? url : trimmed }
     return resolved.absoluteString
   }
 }
@@ -330,6 +404,12 @@ private final class ReactNativeNavigation: NavigationListener, @unchecked Sendab
   func onNavigate(url: String, replace: Bool) {
     DispatchQueue.main.async { [weak owner] in
       MainActor.assumeIsolated { owner?.navigate(to: url, replace: replace) }
+    }
+  }
+
+  func onPop() {
+    DispatchQueue.main.async { [weak owner] in
+      MainActor.assumeIsolated { owner?.pop() }
     }
   }
 
@@ -390,5 +470,56 @@ private final class ReactNativeHostCalls {
       }
       return nil
     }
+  }
+}
+
+/// Strips cookies across cross-origin HTTP 3xx hops (latched so bounce-back redirects never
+/// regain cookies or host trust) and blocks non-HTTP(S) / userinfo redirect targets.
+private final class CrossOriginRedirectDelegate: NSObject, URLSessionTaskDelegate,
+  @unchecked Sendable
+{
+  private let pinnedOrigin: String?
+  private let lock = NSLock()
+  private var _leftPinnedOrigin = false
+
+  var leftPinnedOrigin: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _leftPinnedOrigin
+  }
+
+  init(pinnedOrigin: String?) {
+    self.pinnedOrigin = pinnedOrigin
+    super.init()
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    guard let redirectURL = request.url, let redirectOrigin = aetherOrigin(of: redirectURL) else {
+      lock.lock()
+      _leftPinnedOrigin = true
+      lock.unlock()
+      completionHandler(nil)
+      return
+    }
+    lock.lock()
+    if pinnedOrigin == nil || redirectOrigin != pinnedOrigin {
+      _leftPinnedOrigin = true
+    }
+    let left = _leftPinnedOrigin
+    lock.unlock()
+    if left {
+      var downgraded = request
+      downgraded.httpShouldHandleCookies = false
+      downgraded.setValue(nil, forHTTPHeaderField: "Cookie")
+      completionHandler(downgraded)
+      return
+    }
+    completionHandler(request)
   }
 }
