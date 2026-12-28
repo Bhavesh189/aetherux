@@ -203,3 +203,276 @@ fn test_wants_markdown_and_doc_alternate_link() {
         r#"<link rel="alternate" type="text/markdown" href="/docs/quickstart?format=md">"#
     ));
 }
+
+#[tokio::test]
+async fn static_studio_fallback_and_compile_reject_path_traversal() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    let _cfg = crate::config::override_app_config_for_test(crate::config::AppConfig::default());
+    let tmp = std::env::temp_dir().join(format!(
+        "aether_aud0054_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let app_dir = tmp.join("app");
+    let src_dir = app_dir.join("src");
+    let dist_dir = app_dir.join("dist");
+    let styles_dir = dist_dir.join("_aether/styles");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&styles_dir).unwrap();
+
+    std::fs::write(tmp.join("secret.css"), "SECRET_CSS").unwrap();
+    std::fs::write(tmp.join("secret.txt"), "SECRET_TXT").unwrap();
+    std::fs::write(tmp.join("secret.dict"), "SECRET_DICT").unwrap();
+    std::fs::write(tmp.join("secret.html"), "<html>SECRET_HTML</html>").unwrap();
+    std::fs::write(styles_dir.join("ok.css"), "body{color:red}").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.join("secret.html"), dist_dir.join("escaped.html")).unwrap();
+
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.routing.src_dir = "src".to_string();
+    cfg.routing.dist_dir = "dist".to_string();
+    let state = ServerState {
+        resolver: Arc::new(aether_host_resolver::HostResolver::new()),
+        hot_reload_tx: None,
+        change_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        recent_changes: Arc::new(RwLock::new(Vec::new())),
+        config: cfg,
+        atomic_registry: Arc::new(RwLock::new(aether_web_ssr::FrozenAtomicRegistry::new(
+            aether_web_ssr::CompilationMode::Development,
+        ))),
+        file_cache: Arc::new(RwLock::new(HashMap::new())),
+        jit_cache: Arc::new(RwLock::new(HashMap::new())),
+        lfh_store: Arc::new(RwLock::new(HashMap::new())),
+        runtime_cache: Arc::new(RwLock::new(Some(crate::state::RuntimeCacheEntry {
+            content: "// stub".to_string(),
+            hash: "0".to_string(),
+        }))),
+        mode: "development".to_string(),
+        project_root: app_dir.clone(),
+        aether_root: app_dir,
+        is_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        active_sse_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        connected_clients: Arc::new(RwLock::new(HashMap::new())),
+        next_sse_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        compression_dict: None,
+        log_buffer: Arc::new(crate::runtime_logs::LogBuffer::new(100, None)),
+        authenticator: None,
+        layout_provider: None,
+        push_token_store: Arc::new(crate::push::InMemoryPushTokenStore::new()),
+    };
+    let app = crate::handlers::build_router(state.clone());
+    let mut prod_state = state.clone();
+    prod_state.mode = "production".to_string();
+    let prod_app = crate::handlers::build_router(prod_state);
+
+    // 1. Traversal via percent-decoded %2F in /_aether/styles/* and /_aether/studio/*
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_aether/styles/..%2F..%2F..%2Fsecret.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_aether/studio/..%2F..%2F..%2Fsecret.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 2. Traversal via raw .. in fallback static/dict/runtime paths
+    for uri in [
+        "/../../secret.txt",
+        "/_aether/dict/../../../secret.dict",
+        "/_aether/scripts/aether.../../secret.js",
+    ] {
+        let res = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_ne!(res.status(), StatusCode::OK, "expected traversal rejection for {uri}");
+    }
+
+    // 3. Symlink escape in static_mode is blocked
+    #[cfg(unix)]
+    {
+        let res = prod_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/escaped?serving_mode=static")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res.status(), StatusCode::OK);
+    }
+
+    // 4. Dev compile rejects traversal filenames directly, and route helpers reject ..
+    let compile_resp = super::layout::handle_compile_request(
+        axum::extract::State(state),
+        axum::Json(super::layout::CompileRequest {
+            code: "export default () => null".to_string(),
+            filename: "../../pwn.tsx".to_string(),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(compile_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(super::resolve_route_to_source_file(&src_dir, "../../secret").is_none());
+    assert!(crate::jit::a2ui::find_a2ui_source(&src_dir, "../../secret").is_none());
+
+    // 5. Legitimate CSS asset still serves 200 OK
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/_aether/styles/ok.css").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"body{color:red}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preload_all_layouts_serves_static_and_studio_on_symlinked_root() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+    use tower::ServiceExt;
+
+    let _globals = crate::SERVER_GLOBALS_TEST_LOCK.lock().await;
+    let _cfg = crate::config::override_app_config_for_test(crate::config::AppConfig::default());
+    crate::static_cache::clear_static_cache();
+    let prev_screen_cache = crate::jit::SCREEN_CACHE.read().ok().and_then(|g| g.clone());
+    let prev_route_index = crate::jit::ROUTE_FILE_INDEX.read().ok().and_then(|g| g.clone());
+
+    let tmp = std::env::temp_dir().join(format!(
+        "aether_aud0054_sym_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let real_app = tmp.join("real_app");
+    std::fs::create_dir_all(real_app.join("src")).unwrap();
+    std::fs::create_dir_all(real_app.join("dist/images")).unwrap();
+    std::fs::create_dir_all(real_app.join("server/studio/dist/assets")).unwrap();
+
+    std::fs::write(real_app.join("dist/images/logo.png"), b"PNGDATA").unwrap();
+    std::fs::write(real_app.join("dist/hello.txt"), b"HELLO_DIST").unwrap();
+    std::fs::write(
+        real_app.join("server/studio/dist/assets/live.js"),
+        b"console.log('live_studio');",
+    )
+    .unwrap();
+
+    let outside_secret = tmp.join("outside.png");
+    std::fs::write(&outside_secret, b"OUTSIDE_SECRET").unwrap();
+    std::os::unix::fs::symlink(&outside_secret, real_app.join("dist/images/escape.png")).unwrap();
+
+    let link_app = tmp.join("link_app");
+    std::os::unix::fs::symlink(&real_app, &link_app).unwrap();
+    // Non-canonical root path (symlinked directory + `.` segment), matching macOS `/tmp`/`/var` or `./`.
+    let noncanon_root = link_app.join(".");
+
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.routing.src_dir = "src".to_string();
+    cfg.routing.dist_dir = "dist".to_string();
+    let state = ServerState {
+        resolver: Arc::new(aether_host_resolver::HostResolver::new()),
+        hot_reload_tx: None,
+        change_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        recent_changes: Arc::new(RwLock::new(Vec::new())),
+        config: cfg,
+        atomic_registry: Arc::new(RwLock::new(aether_web_ssr::FrozenAtomicRegistry::new(
+            aether_web_ssr::CompilationMode::Development,
+        ))),
+        file_cache: Arc::new(RwLock::new(HashMap::new())),
+        jit_cache: Arc::new(RwLock::new(HashMap::new())),
+        lfh_store: Arc::new(RwLock::new(HashMap::new())),
+        runtime_cache: Arc::new(RwLock::new(Some(crate::state::RuntimeCacheEntry {
+            content: "// stub".to_string(),
+            hash: "0".to_string(),
+        }))),
+        mode: "development".to_string(),
+        project_root: noncanon_root.clone(),
+        aether_root: noncanon_root,
+        is_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        active_sse_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        connected_clients: Arc::new(RwLock::new(HashMap::new())),
+        next_sse_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        compression_dict: None,
+        log_buffer: Arc::new(crate::runtime_logs::LogBuffer::new(100, None)),
+        authenticator: None,
+        layout_provider: None,
+        push_token_store: Arc::new(crate::push::InMemoryPushTokenStore::new()),
+    };
+
+    crate::jit::preload_all_layouts(&state);
+    let app = crate::handlers::build_router(state);
+
+    // 1. Static asset inside preloaded non-canonical dist/ resolves through STATIC_MANIFEST.
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/images/logo.png").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(&axum::body::to_bytes(res.into_body(), 1024).await.unwrap()[..], b"PNGDATA");
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/hello.txt").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(&axum::body::to_bytes(res.into_body(), 1024).await.unwrap()[..], b"HELLO_DIST");
+
+    // 2. Live-disk Studio override inside non-canonical project_root serves from disk.
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/_aether/studio/assets/live.js").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        &axum::body::to_bytes(res.into_body(), 1024).await.unwrap()[..],
+        b"console.log('live_studio');"
+    );
+
+    // 3. Symlink inside dist/ escaping outside root stays blocked even after preload_all_layouts.
+    let res = app
+        .oneshot(Request::builder().uri("/images/escape.png").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    crate::static_cache::clear_static_cache();
+    if let Ok(mut g) = crate::jit::SCREEN_CACHE.write() {
+        *g = prev_screen_cache;
+    }
+    if let Ok(mut g) = crate::jit::ROUTE_FILE_INDEX.write() {
+        *g = prev_route_index;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
