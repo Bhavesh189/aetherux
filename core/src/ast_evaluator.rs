@@ -663,8 +663,8 @@ pub(crate) fn js_date_utc(f: [f64; 7]) -> f64 {
 }
 
 pub(crate) fn decompose_epoch_ms(ts_millis: i64) -> (i64, u8, u8, u8, u8, u8, u8, i64) {
-    let secs = if ts_millis >= 0 { ts_millis / 1000 } else { (ts_millis - 999) / 1000 };
-    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 };
+    let secs = if ts_millis >= 0 { ts_millis / 1000 } else { ts_millis.saturating_sub(999) / 1000 };
+    let days = if secs >= 0 { secs / 86400 } else { secs.saturating_sub(86399) / 86400 };
     let mut rem_secs = secs % 86400;
     if rem_secs < 0 {
         rem_secs += 86400;

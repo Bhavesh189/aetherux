@@ -17,8 +17,12 @@
 // tells its own frame apart from every other window by `event.source` alone:
 // a host RPC, a ready signal or a reply from anywhere else is ignored.
 
+import * as fs from 'fs';
+import * as path from 'path';
+import * as vm from 'vm';
+
 import {AE} from '../../src/constants';
-import {BootedPage, bootGoldenPage, describeDom} from '../harness';
+import {BootedPage, bootGoldenPage, describeDom, specEnv} from '../harness';
 
 describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
   let page: BootedPage;
@@ -405,6 +409,20 @@ describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
       expect(calls.length).toBe(1);
       expect(Array.isArray(calls[0].untrustedRpc)).toBe(true);
 
+      // A sandbox SHARE RPC carrying blobId must be dropped.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'SHARE',
+          payload: {
+            title: 'Blob Attempt',
+            blobId: 'blob_11111111-2222-4333-8444-555555555555',
+          },
+        },
+        own,
+      );
+      expect(calls.length).toBe(1);
+
       // Once the host moves to a trusted route, a lingering sandbox iframe's
       // SHARE RPC must be dropped rather than escalating into trusted share.
       calls.length = 0;
@@ -733,8 +751,719 @@ describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
       } finally {
         delete (Object.prototype as any).secretHeaders;
       }
+
+      const beforeBlobCalls = seenInit.length;
+      const blobCases: Array<[string, any]> = [
+        ['f_blob_rt', {url: 'https://api.example.com/ok', options: {responseType: 'blob'}}],
+        ['f_blob_rt_top', {url: 'https://api.example.com/ok', responseType: 'blob'}],
+        ['f_blob_id', {url: 'https://api.example.com/ok', options: {method: 'POST', bodyBlobId: 'blob_11111111-2222-4333-8444-555555555555'}}],
+        ['f_blob_id_top', {url: 'https://api.example.com/ok', bodyBlobId: 'blob_11111111-2222-4333-8444-555555555555'}],
+        ['f_blob_mp', {url: 'https://api.example.com/ok', options: {method: 'POST', bodyMultipart: [{name: 'a', value: '1'}]}}],
+        ['f_blob_sub', {url: 'https://api.example.com/ok', options: {method: 'POST', body: 'X', bodyBlobSubstitutions: {X: {blobId: 'blob_11111111-2222-4333-8444-555555555555', encoding: 'utf8'}}}}],
+      ];
+      for (const [id, payload] of blobCases) {
+        post({type: AE.IPC_HOST_RPC, actionType: 'FETCH', rpcId: id, payload}, own);
+      }
+      await page.settle();
+      expect(seenInit.length).toBe(beforeBlobCalls);
+      for (const [id] of blobCases) {
+        expect(replyFor(id)?.success).toBe(false);
+        expect(replyFor(id)?.error).toContain('SecurityError');
+      }
     } finally {
       (page.window as any).fetch = origFetch;
+    }
+  });
+
+  it('handles HOST_INVOKE RPCs strictly as untrusted with validation, caps, and clone safety', async () => {
+    const {Aether} = page;
+    const own = frameWindow();
+    const sent: jasmine.Spy = spyOn(own, 'postMessage');
+    post({type: AE.IPC_SANDBOX_READY}, own);
+    await page.settle();
+
+    // Even if the host window reports trusted at the moment the RPC arrives,
+    // sandbox HOST_INVOKE MUST always evaluate as untrusted (isTrusted = false).
+    const origIsTrusted = Aether.isCurrentRouteTrusted;
+    const origMcpApp = Aether.mcpApp;
+    Aether.isCurrentRouteTrusted = () => true;
+    Aether.host.clear();
+
+    const privCalls: unknown[] = [];
+    const aetherCalls: unknown[] = [];
+    const seenArgs: unknown[] = [];
+    let resolveSlow: ((v: unknown) => void) | null = null;
+    try {
+      Aether.host.register(
+        'pub.sync',
+        (call: any) => {
+          seenArgs.push(call.args);
+          return {sum: Number(call.args.a || 0) + Number(call.args.b || 0)};
+        },
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.async',
+        async (call: any) => ({echo: call.args.msg}),
+        {allowUntrusted: true},
+      );
+      Aether.host.register('pub.null', () => null, {allowUntrusted: true});
+      Aether.host.register(
+        'pub.fn',
+        () => (() => 'nope') as unknown,
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.uncloneable',
+        () => ({sentinel: 'throw-clone'}),
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.huge',
+        () => ({data: 'x'.repeat(300 * 1024)}),
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.throw',
+        () => {
+          const e = new Error('public-failure');
+          e.stack = 'SECRET_STACK_LINE_12345';
+          throw e;
+        },
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.reject',
+        async () => {
+          const e = new Error('async-failure');
+          e.stack = 'SECRET_ASYNC_STACK_999';
+          throw e;
+        },
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.slow',
+        () => new Promise((r) => { resolveSlow = r; }),
+        {allowUntrusted: true},
+      );
+      Aether.host.register('priv.default', (call: any) => {
+        privCalls.push(call);
+        return 'secret';
+      });
+      Aether.host.register(
+        'aether.reserved',
+        (call: any) => {
+          aetherCalls.push(call);
+          return 'secret';
+        },
+        {allowUntrusted: true},
+      );
+
+      sent.and.callFake((msg: any) => {
+        if (
+          msg?.type === '__AE_HOST_INVOKE_RESPONSE__' &&
+          msg?.result?.sentinel === 'throw-clone'
+        ) {
+          throw new Error('DataCloneError: object could not be cloned');
+        }
+      });
+
+      const sendHost = (rpcId: unknown, payload: unknown) =>
+        post({type: AE.IPC_HOST_RPC, actionType: 'HOST_INVOKE', rpcId, payload}, own);
+      const replyFor = (rpcId: string) => {
+        const matches = sent.calls
+          .allArgs()
+          .map((a) => a[0])
+          .filter(
+            (m) => m?.type === '__AE_HOST_INVOKE_RESPONSE__' && m?.rpcId === rpcId,
+          );
+        return matches[matches.length - 1];
+      };
+
+      // Missing/non-string/oversized rpcId is ignored.
+      const before = sent.calls.count();
+      sendHost('', {functionId: 'pub.sync'});
+      sendHost(123, {functionId: 'pub.sync'});
+      sendHost(undefined, {functionId: 'pub.sync'});
+      sendHost('r'.repeat(129), {functionId: 'pub.sync'});
+      expect(sent.calls.count()).toBe(before);
+      const maxRpcId = 'r'.repeat(128);
+      sendHost(maxRpcId, {functionId: 'pub.sync', args: {a: 1, b: 1}});
+
+      // Sync, async, null -> undefined, unregistered -> undefined.
+      sendHost('h_sync', {functionId: 'pub.sync', args: {a: 2, b: 5}});
+      sendHost('h_async', {functionId: 'pub.async', args: {msg: 'hi'}});
+      sendHost('h_null', {functionId: 'pub.null'});
+      sendHost('h_missing', {functionId: 'does.not.exist'});
+
+      // Trusted-only and reserved aether.* are rejected with SecurityError and never invoked.
+      sendHost('h_priv', {functionId: 'priv.default'});
+      sendHost('h_res', {functionId: 'aether.reserved'});
+
+      // Empty, non-string, and oversized (> 256 UTF-8 bytes) functionId reject cleanly.
+      sendHost('h_empty', {functionId: ''});
+      sendHost('h_num', {functionId: 42});
+      sendHost('h_big_ascii', {functionId: 'a'.repeat(257)});
+      sendHost('h_big_utf8', {functionId: 'あ'.repeat(100)});
+
+      // Non-cloneable (bare function + DataCloneError), oversized result, and throwing/rejecting handlers.
+      sendHost('h_fn', {functionId: 'pub.fn'});
+      sendHost('h_clone', {functionId: 'pub.uncloneable'});
+      sendHost('h_huge', {functionId: 'pub.huge'});
+      sendHost('h_throw', {functionId: 'pub.throw'});
+      sendHost('h_reject', {functionId: 'pub.reject'});
+
+      // Prototype-pollution keys in args are stripped.
+      const dirtyArgs = JSON.parse(
+        '{"a":1,"b":2,"__proto__":{"polluted":true},"nested":{"constructor":"bad","prototype":"bad"}}',
+      );
+      sendHost('h_proto_args', {functionId: 'pub.sync', args: dirtyArgs});
+
+      await page.settle();
+
+      expect(replyFor(maxRpcId)).toEqual(
+        jasmine.objectContaining({success: true, result: {sum: 2}}),
+      );
+      expect(replyFor('h_sync')).toEqual(
+        jasmine.objectContaining({success: true, result: {sum: 7}}),
+      );
+      expect(replyFor('h_async')).toEqual(
+        jasmine.objectContaining({success: true, result: {echo: 'hi'}}),
+      );
+      expect(replyFor('h_null')?.success).toBe(true);
+      expect(replyFor('h_null')?.result).toBeUndefined();
+      expect(replyFor('h_missing')?.success).toBe(true);
+      expect(replyFor('h_missing')?.result).toBeUndefined();
+
+      expect(privCalls).toEqual([]);
+      expect(replyFor('h_priv')?.success).toBe(false);
+      expect(replyFor('h_priv')?.errorName).toBe('SecurityError');
+      expect(replyFor('h_priv')?.error).toContain('SecurityError');
+
+      expect(aetherCalls).toEqual([]);
+      expect(replyFor('h_res')?.success).toBe(false);
+      expect(replyFor('h_res')?.errorName).toBe('SecurityError');
+
+      expect(replyFor('h_empty')?.success).toBe(false);
+      expect(replyFor('h_num')?.success).toBe(false);
+      expect(replyFor('h_big_ascii')?.success).toBe(false);
+      expect(replyFor('h_big_utf8')?.success).toBe(false);
+
+      expect(replyFor('h_fn')?.success).toBe(false);
+      expect(replyFor('h_fn')?.error).toContain('not cloneable');
+      expect(replyFor('h_clone')?.success).toBe(false);
+      expect(replyFor('h_clone')?.error).toContain('not cloneable');
+      expect(replyFor('h_huge')?.success).toBe(false);
+      expect(replyFor('h_huge')?.error).toContain('exceeds maximum size');
+
+      expect(replyFor('h_throw')?.success).toBe(false);
+      expect(replyFor('h_throw')?.error).toContain('public-failure');
+      expect(replyFor('h_throw')?.error).not.toContain('SECRET_STACK');
+      expect(replyFor('h_reject')?.success).toBe(false);
+      expect(replyFor('h_reject')?.error).toContain('async-failure');
+      expect(replyFor('h_reject')?.error).not.toContain('SECRET_ASYNC_STACK');
+
+      expect(({} as any).polluted).toBeUndefined();
+      const lastArgs = seenArgs[seenArgs.length - 1] as Record<string, any>;
+      expect(Object.prototype.hasOwnProperty.call(lastArgs, '__proto__')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(lastArgs.nested, 'constructor')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(lastArgs.nested, 'prototype')).toBe(false);
+
+      // Falsy return values, JSON.parse(serialized) parity, and capped error messages.
+      Aether.host.register('pub.false', () => false, {allowUntrusted: true});
+      Aether.host.register('pub.zero', () => 0, {allowUntrusted: true});
+      Aether.host.register('pub.empty', () => '', {allowUntrusted: true});
+      Aether.host.register('pub.bigint', () => BigInt(42), {allowUntrusted: true});
+      Aether.host.register('pub.map', () => new Map([['a', 1]]), {allowUntrusted: true});
+      Aether.host.register('pub.set', () => new Set([1, 2]), {allowUntrusted: true});
+      Aether.host.register('pub.ab', () => new ArrayBuffer(1024 * 1024), {allowUntrusted: true});
+      Aether.host.register(
+        'pub.ret_err',
+        () => {
+          const e: any = new Error('returned-err');
+          e.stack = 'RET_ERR_STACK_SECRET';
+          // ES2022 `new Error(msg, {cause})` defines `cause` non-enumerable.
+          Object.defineProperty(e, 'cause', {
+            value: 'RET_ERR_CAUSE_SECRET',
+            enumerable: false,
+            configurable: true,
+          });
+          return e;
+        },
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.tojson',
+        () => ({
+          secret: 'hidden',
+          ok: 7,
+          toJSON() {
+            return {ok: 7};
+          },
+        }),
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.tojson_undef',
+        () => ({toJSON: () => undefined}),
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.long_err',
+        () => {
+          throw new Error('e'.repeat(10_000));
+        },
+        {allowUntrusted: true},
+      );
+      Aether.host.register('pub.echo_args', (call: any) => call.args, {allowUntrusted: true});
+
+      sendHost('h_false', {functionId: 'pub.false'});
+      sendHost('h_zero', {functionId: 'pub.zero'});
+      sendHost('h_emptystr', {functionId: 'pub.empty'});
+      sendHost('h_bigint_res', {functionId: 'pub.bigint'});
+      sendHost('h_map_res', {functionId: 'pub.map'});
+      sendHost('h_set_res', {functionId: 'pub.set'});
+      sendHost('h_ab_res', {functionId: 'pub.ab'});
+      sendHost('h_ret_err', {functionId: 'pub.ret_err'});
+      sendHost('h_tojson', {functionId: 'pub.tojson'});
+      sendHost('h_tojson_undef', {functionId: 'pub.tojson_undef'});
+      sendHost('h_long_err', {functionId: 'pub.long_err'});
+
+      // Args validation: cycles, depth > 16, oversized, DAG DoS, sparse arrays,
+      // typed arrays / non-plain objects, BigInt, and small legitimate DAGs/holes.
+      const circular: any = {};
+      circular.self = circular;
+      let deep: any = {leaf: 1};
+      for (let i = 0; i < 18; i++) deep = {next: deep};
+      let dagArr: any = 'x';
+      for (let i = 0; i < 16; i++) dagArr = [dagArr, dagArr, dagArr, dagArr];
+      let dagObj: any = {v: 1};
+      for (let i = 0; i < 16; i++) dagObj = {a: dagObj, b: dagObj, c: dagObj, d: dagObj};
+      const sparseHuge = new Array(1e8);
+      const sparseSmall = new Array(3);
+      sparseSmall[0] = 1;
+      sparseSmall[2] = 3;
+      const shared = {x: 9};
+
+      const t0 = Date.now();
+      sendHost('h_arg_circ', {functionId: 'pub.echo_args', args: circular});
+      sendHost('h_arg_deep', {functionId: 'pub.echo_args', args: deep});
+      sendHost('h_arg_big', {functionId: 'pub.echo_args', args: {s: 'x'.repeat(300 * 1024)}});
+      sendHost('h_arg_dag_arr', {functionId: 'pub.echo_args', args: {d: dagArr}});
+      sendHost('h_arg_dag_obj', {functionId: 'pub.echo_args', args: dagObj});
+      sendHost('h_arg_sparse_huge', {functionId: 'pub.echo_args', args: {a: sparseHuge}});
+      sendHost('h_arg_sparse_small', {functionId: 'pub.echo_args', args: {a: sparseSmall}});
+      sendHost('h_arg_shared', {functionId: 'pub.echo_args', args: {a: shared, b: shared}});
+      sendHost('h_arg_u8_top', {functionId: 'pub.echo_args', args: new Uint8Array(8)});
+      sendHost('h_arg_u8_nested', {functionId: 'pub.echo_args', args: {b: new Uint8Array(8)}});
+      sendHost('h_arg_date', {functionId: 'pub.echo_args', args: {d: new Date()}});
+      sendHost('h_arg_map', {functionId: 'pub.echo_args', args: {m: new Map()}});
+      sendHost('h_arg_bigint', {functionId: 'pub.echo_args', args: {n: BigInt(1)}});
+      expect(Date.now() - t0).toBeLessThan(1000);
+
+      await page.settle();
+
+      expect(replyFor('h_false')).toEqual(jasmine.objectContaining({success: true, result: false}));
+      expect(replyFor('h_zero')).toEqual(jasmine.objectContaining({success: true, result: 0}));
+      expect(replyFor('h_emptystr')).toEqual(jasmine.objectContaining({success: true, result: ''}));
+      expect(replyFor('h_bigint_res')?.success).toBe(false);
+      expect(replyFor('h_map_res')?.result).toEqual({});
+      expect(replyFor('h_map_res')?.result instanceof Map).toBe(false);
+      expect(replyFor('h_set_res')?.result).toEqual({});
+      expect(replyFor('h_set_res')?.result instanceof Set).toBe(false);
+      expect(replyFor('h_ab_res')?.result).toEqual({});
+      expect(replyFor('h_ab_res')?.result instanceof ArrayBuffer).toBe(false);
+      expect(replyFor('h_ret_err')?.result).toEqual({});
+      expect(JSON.stringify(replyFor('h_ret_err'))).not.toContain('RET_ERR_STACK_SECRET');
+      expect(JSON.stringify(replyFor('h_ret_err'))).not.toContain('RET_ERR_CAUSE_SECRET');
+      expect(replyFor('h_tojson')?.result).toEqual({ok: 7});
+      expect(replyFor('h_tojson_undef')?.success).toBe(false);
+      expect(replyFor('h_long_err')?.success).toBe(false);
+      expect(String(replyFor('h_long_err')?.error).length).toBeLessThanOrEqual(4096);
+
+      expect(replyFor('h_arg_circ')?.success).toBe(false);
+      expect(replyFor('h_arg_deep')?.success).toBe(false);
+      expect(replyFor('h_arg_big')?.success).toBe(false);
+      expect(replyFor('h_arg_dag_arr')?.success).toBe(false);
+      expect(replyFor('h_arg_dag_obj')?.success).toBe(false);
+      expect(replyFor('h_arg_sparse_huge')?.success).toBe(false);
+      expect(replyFor('h_arg_sparse_small')?.result).toEqual({a: [1, null, 3]});
+      expect(Object.prototype.hasOwnProperty.call(replyFor('h_arg_sparse_small')?.result.a, 1)).toBe(true);
+      expect(replyFor('h_arg_shared')?.result).toEqual({a: {x: 9}, b: {x: 9}});
+      expect(replyFor('h_arg_u8_top')?.success).toBe(false);
+      expect(replyFor('h_arg_u8_nested')?.success).toBe(false);
+      expect(replyFor('h_arg_date')?.success).toBe(false);
+      expect(replyFor('h_arg_map')?.success).toBe(false);
+      expect(replyFor('h_arg_bigint')?.success).toBe(false);
+
+      // Concurrency cap (32 in-flight -> 33rd rejects, freed on settle) & duplicate rpcId.
+      const resolvers: Array<(v: unknown) => void> = [];
+      Aether.host.register(
+        'pub.gate',
+        () => new Promise((r) => { resolvers.push(r); }),
+        {allowUntrusted: true},
+      );
+      for (let i = 0; i < 32; i++) {
+        sendHost(`h_cap_${i}`, {functionId: 'pub.gate'});
+      }
+      sendHost('h_cap_0', {functionId: 'pub.gate'});
+      expect(replyFor('h_cap_0')?.success).toBe(false);
+      expect(replyFor('h_cap_0')?.error).toContain('duplicate');
+      sendHost('h_cap_32', {functionId: 'pub.gate'});
+      expect(replyFor('h_cap_32')?.success).toBe(false);
+      expect(replyFor('h_cap_32')?.error).toContain('concurrent');
+      resolvers[0]('first');
+      await page.settle();
+      expect(replyFor('h_cap_0')).toEqual(jasmine.objectContaining({success: true, result: 'first'}));
+      sendHost('h_cap_33', {functionId: 'pub.sync', args: {a: 3, b: 4}});
+      await page.settle();
+      expect(replyFor('h_cap_33')).toEqual(jasmine.objectContaining({success: true, result: {sum: 7}}));
+      for (let i = 1; i < resolvers.length; i++) resolvers[i](null);
+      await page.settle();
+
+      // StateDelta returned by an allowUntrusted handler MUST be applied as untrusted
+      // even when the host window currently reports trusted.
+      const plugins = (page.window as any).AetherPlugins;
+      expect(plugins?.state?.isRouteTrusted?.()).toBe(true);
+      const origCmd = plugins?.actions?.setCommandTableEntry;
+      const cmdCalls: unknown[] = [];
+      if (plugins?.actions) {
+        plugins.actions.setCommandTableEntry = (...a: unknown[]) => { cmdCalls.push(a); };
+      }
+      const origEntities = plugins?.entities;
+      const entityCalls: unknown[] = [];
+      const setCalls: unknown[] = [];
+      plugins.entities = {
+        normalizedEntityStore: {
+          setEntity: (...a: unknown[]) => { entityCalls.push(a); },
+          patchEntity: (...a: unknown[]) => { entityCalls.push(a); },
+          patchSet: (...a: unknown[]) => { setCalls.push(a); },
+          getHydratedSetItems: () => null,
+        },
+      };
+      const origStorage = plugins?.storage;
+      const storageWrites: unknown[] = [];
+      plugins.storage = {
+        keyValueStorageAdapter: {
+          setItem: (...a: unknown[]) => { storageWrites.push(a); },
+        },
+      };
+      const origSession = (page.window as any).AetherSession;
+      (page.window as any).AetherSession = {};
+      Aether.host.register(
+        'pub.delta',
+        () => ({
+          operations: [
+            {command_key: 'evil.cmd', commands: [{type: 'noop'}]},
+            {entity_type: 'User', entity_id: '1', entity_properties: {name: {stringValue: 'pwn'}}},
+            {set_id: 'users', op: 'add', entity_ids: ['1']},
+            {storage_path: 'tok', value: 'x'},
+            {session_path: 'sid', value: 'y'},
+            {state_path: 'storage.k', value: '1'},
+            {state_path: 'session.k', value: '2'},
+            {state_path: 'sys.role', value: 'admin'},
+            {state_path: '_aetherSecret', value: '1'},
+            {state_path: 'normalOk', value: 'yes'},
+          ],
+        }),
+        {allowUntrusted: true},
+      );
+      Aether.host.register(
+        'pub.delta_nested',
+        () => ({stateDelta: {operations: [{state_path: 'sys.nested', value: 'no'}]}}),
+        {allowUntrusted: true},
+      );
+      try {
+        sendHost('h_delta', {functionId: 'pub.delta'});
+        sendHost('h_delta_nested', {functionId: 'pub.delta_nested'});
+        await page.settle();
+        const st = Aether._liveState ?? Aether.state;
+        expect(cmdCalls).toEqual([]);
+        expect(entityCalls).toEqual([]);
+        expect(setCalls).toEqual([]);
+        expect(storageWrites).toEqual([]);
+        expect((page.window as any).AetherSession).toEqual({});
+        expect(st['sandbox.storage.tok']).toBe('x');
+        expect(st['sandbox.session.sid']).toBe('y');
+        expect(st['storage.k']).toBeUndefined();
+        expect(st['sandbox.storage.k']).toBe('1');
+        expect(st['session.k']).toBeUndefined();
+        expect(st['sandbox.session.k']).toBe('2');
+        expect(st['sys.role']).toBeUndefined();
+        expect(st['sys.nested']).toBeUndefined();
+        expect(st['_aetherSecret']).toBeUndefined();
+        expect(st['normalOk']).toBe('yes');
+      } finally {
+        if (plugins?.actions) plugins.actions.setCommandTableEntry = origCmd;
+        plugins.entities = origEntities;
+        plugins.storage = origStorage;
+        (page.window as any).AetherSession = origSession;
+      }
+
+      // Inherited Object.prototype.functionId is ignored.
+      try {
+        (Object.prototype as any).functionId = 'pub.sync';
+        sendHost('h_proto_id', {});
+        await page.settle();
+        expect(replyFor('h_proto_id')?.success).toBe(false);
+      } finally {
+        delete (Object.prototype as any).functionId;
+      }
+
+      // MCP App guest blocks non-callTool host calls; callTool still respects allowUntrusted.
+      Aether.mcpApp = {isActive: true};
+      sendHost('h_mcp', {functionId: 'pub.sync'});
+      Aether.host.register('callTool', () => 'denied-tool');
+      sendHost('h_mcp_tool_priv', {functionId: 'callTool'});
+      await page.settle();
+      expect(replyFor('h_mcp')?.success).toBe(false);
+      expect(replyFor('h_mcp')?.errorName).toBe('SecurityError');
+      expect(replyFor('h_mcp_tool_priv')?.success).toBe(false);
+      expect(replyFor('h_mcp_tool_priv')?.errorName).toBe('SecurityError');
+      Aether.host.register('callTool', () => 'ok-tool', {allowUntrusted: true});
+      sendHost('h_mcp_tool_pub', {functionId: 'callTool'});
+      await page.settle();
+      expect(replyFor('h_mcp_tool_pub')).toEqual(
+        jasmine.objectContaining({success: true, result: 'ok-tool'}),
+      );
+      Aether.mcpApp = origMcpApp;
+
+      // Missing (null/undefined) Aether.host resolves undefined; primitive or missing-own
+      // invokeUntrusted (including inherited Object.prototype.invokeUntrusted) fails closed.
+      const origHost = Aether.host;
+      let plainCalled = false;
+      try {
+        Aether.host = undefined as any;
+        sendHost('h_host_undef', {functionId: 'pub.sync'});
+        Aether.host = null as any;
+        sendHost('h_host_null', {functionId: 'pub.sync'});
+        Aether.host = 0 as any;
+        sendHost('h_host_zero', {functionId: 'pub.sync'});
+        Aether.host = false as any;
+        sendHost('h_host_false', {functionId: 'pub.sync'});
+        Aether.host = '' as any;
+        sendHost('h_host_empty', {functionId: 'pub.sync'});
+        Aether.host = (() => {
+          plainCalled = true;
+          return Promise.resolve('leaked');
+        }) as any;
+        sendHost('h_plain', {functionId: 'pub.sync'});
+        (Object.prototype as any).invokeUntrusted = () => {
+          plainCalled = true;
+          return Promise.resolve('proto-leaked');
+        };
+        sendHost('h_proto_invoke', {functionId: 'pub.sync'});
+        await page.settle();
+        expect(replyFor('h_host_undef')?.success).toBe(true);
+        expect(replyFor('h_host_undef')?.result).toBeUndefined();
+        expect(replyFor('h_host_null')?.success).toBe(true);
+        expect(replyFor('h_host_null')?.result).toBeUndefined();
+        for (const id of [
+          'h_host_zero',
+          'h_host_false',
+          'h_host_empty',
+          'h_plain',
+          'h_proto_invoke',
+        ]) {
+          expect(replyFor(id)?.success).toBe(false);
+          expect(replyFor(id)?.errorName).toBe('SecurityError');
+        }
+        expect(plainCalled).toBe(false);
+      } finally {
+        delete (Object.prototype as any).invokeUntrusted;
+        Aether.host = origHost;
+      }
+
+      // Terminating sandbox while a call is in flight drops both the stale reply
+      // and any returned StateDelta.
+      let resolveSlowDelta: ((v: unknown) => void) | null = null;
+      Aether.host.register(
+        'pub.slow_delta',
+        () => new Promise((r) => { resolveSlowDelta = r; }),
+        {allowUntrusted: true},
+      );
+      sendHost('h_slow', {functionId: 'pub.slow'});
+      sendHost('h_slow_delta', {functionId: 'pub.slow_delta'});
+      Aether.sandbox.terminate();
+      (resolveSlow as any)?.('late');
+      (resolveSlowDelta as any)?.({operations: [{state_path: 'normalStale', value: 'bad'}]});
+      await page.settle();
+      expect(replyFor('h_slow')).toBeUndefined();
+      expect(replyFor('h_slow_delta')).toBeUndefined();
+      expect((Aether._liveState ?? Aether.state)['normalStale']).toBeUndefined();
+    } finally {
+      Aether.isCurrentRouteTrusted = origIsTrusted;
+      Aether.mcpApp = origMcpApp;
+      Aether.host.clear();
+    }
+  });
+
+  it('exposes callable-only Aether.host inside sandbox_runner and bridges end-to-end', async () => {
+    const {Aether} = page;
+    const own = frameWindow();
+    const runnerPath = path.join(path.dirname(specEnv().runtime), 'sandbox_runner.js');
+    const rawRunner = fs.readFileSync(runnerPath, 'utf8');
+    const patchedRunner = rawRunner.replace(/\bimport\(([^)]+)\)/, '__testImport($1)');
+    expect(patchedRunner).not.toBe(rawRunner);
+
+    const origIsTrusted = Aether.isCurrentRouteTrusted;
+    Aether.isCurrentRouteTrusted = () => true;
+    Aether.host.clear();
+
+    const privCalls: number[] = [];
+    const aetherCalls: number[] = [];
+    const hostMessages: any[] = [];
+    Aether.host.register(
+      'pub.add',
+      async (call: any) => Number(call.args.a) + Number(call.args.b),
+      {allowUntrusted: true},
+    );
+    Aether.host.register('pub.null', () => null, {allowUntrusted: true});
+    Aether.host.register('pub.boom', async () => {
+      throw new Error('boom-guest');
+    }, {allowUntrusted: true});
+    Aether.host.register('priv.only', () => {
+      privCalls.push(1);
+      return 'secret';
+    });
+    Aether.host.register('aether.sys', () => {
+      aetherCalls.push(1);
+      return 'secret';
+    }, {allowUntrusted: true});
+
+    const guestListeners: Array<(ev: any) => void> = [];
+    const replyWaiters = new Map<string, (data: any) => void>();
+    let guestGlobal: any = null;
+    spyOn(own, 'postMessage').and.callFake((msg: any) => {
+      for (const l of guestListeners) l({source: guestGlobal.parent, data: msg});
+    });
+    const routeReg = {
+      handlers: {
+        probe: async (_s: any, _p: any, guestAether: any) => {
+          const surface = {
+            type: typeof guestAether.host,
+            frozen: Object.isFrozen(guestAether.host),
+            hasRegister: 'register' in guestAether.host,
+            hasRegisterAsync: 'registerAsync' in guestAether.host,
+            hasUnregister: 'unregister' in guestAether.host,
+            hasClear: 'clear' in guestAether.host,
+            hasIsRegistered: 'isRegistered' in guestAether.host,
+            hasInvokeUntrusted: 'invokeUntrusted' in guestAether.host,
+          };
+          const capture = async (fn: () => Promise<unknown>) => {
+            try {
+              return {ok: true, value: await fn()};
+            } catch (e: any) {
+              return {ok: false, name: e?.name, message: String(e?.message || e)};
+            }
+          };
+          return {
+            surface,
+            add: await capture(() => guestAether.host('pub.add', {a: 10, b: 32})),
+            nul: await capture(() => guestAether.host('pub.null')),
+            missing: await capture(() => guestAether.host('pub.missing')),
+            priv: await capture(() => guestAether.host('priv.only')),
+            reserved: await capture(() => guestAether.host('aether.sys')),
+            empty: await capture(() => guestAether.host('')),
+            nonStr: await capture(() => guestAether.host(123)),
+            oversized: await capture(() => guestAether.host('あ'.repeat(100))),
+            boom: await capture(() => guestAether.host('pub.boom')),
+          };
+        },
+      },
+    };
+    const sandboxWin: any = {
+      console,
+      setTimeout,
+      clearTimeout,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      performance,
+      document: {currentScript: null},
+      parent: {
+        postMessage: (msg: any) => {
+          hostMessages.push(msg);
+          if (msg?.reqId && replyWaiters.has(msg.reqId)) {
+            const fn = replyWaiters.get(msg.reqId)!;
+            replyWaiters.delete(msg.reqId);
+            fn(msg);
+            return;
+          }
+          post(msg, own);
+        },
+      },
+      addEventListener: (type: string, fn: (ev: any) => void) => {
+        if (type === 'message') guestListeners.push(fn);
+      },
+      __testImport: async () => {
+        guestGlobal[AE.SANDBOX_REGISTER_GLOBAL](routeReg);
+      },
+    };
+    sandboxWin.window = sandboxWin;
+    sandboxWin.globalThis = sandboxWin;
+    sandboxWin.self = sandboxWin;
+    guestGlobal = sandboxWin;
+
+    try {
+      vm.runInNewContext(patchedRunner, sandboxWin);
+      const sendToGuest = (msg: any) =>
+        new Promise<any>((resolve) => {
+          replyWaiters.set(msg.reqId, resolve);
+          for (const l of guestListeners) l({source: sandboxWin.parent, data: msg});
+        });
+      const loadRes = await sendToGuest({
+        reqId: 'r_load',
+        type: 'LOAD_ROUTE',
+        src: '/_aether/scripts/routes/test.js',
+        state: {},
+        sysInfo: {},
+      });
+      expect(loadRes.error).toBeUndefined();
+      const callRes = await sendToGuest({
+        reqId: 'r_probe',
+        type: 'CALL_HANDLER',
+        id: 'probe',
+        state: {},
+        sysInfo: {},
+      });
+      expect(callRes.error).toBeUndefined();
+      const r = callRes.result;
+      expect(r.surface).toEqual({
+        type: 'function',
+        frozen: true,
+        hasRegister: false,
+        hasRegisterAsync: false,
+        hasUnregister: false,
+        hasClear: false,
+        hasIsRegistered: false,
+        hasInvokeUntrusted: false,
+      });
+      expect(r.add).toEqual({ok: true, value: 42});
+      expect(r.nul).toEqual({ok: true});
+      expect(r.missing).toEqual({ok: true});
+      expect(r.priv.ok).toBe(false);
+      expect(r.priv.name).toBe('SecurityError');
+      expect(r.reserved.ok).toBe(false);
+      expect(r.reserved.name).toBe('SecurityError');
+      expect(r.empty.ok).toBe(false);
+      expect(r.nonStr.ok).toBe(false);
+      expect(r.oversized.ok).toBe(false);
+      expect(r.boom.ok).toBe(false);
+      expect(r.boom.message).toContain('boom-guest');
+      expect(privCalls).toEqual([]);
+      expect(aetherCalls).toEqual([]);
+      // Reserved and invalid functionIds must be rejected guest-side without sending IPC.
+      const sentIds = hostMessages
+        .filter((m) => m?.actionType === 'HOST_INVOKE')
+        .map((m) => m?.payload?.functionId);
+      expect(sentIds).not.toContain('aether.sys');
+      expect(sentIds).not.toContain('');
+      expect(sentIds).not.toContain(123);
+      expect(sentIds).not.toContain('あ'.repeat(100));
+    } finally {
+      Aether.isCurrentRouteTrusted = origIsTrusted;
+      Aether.host.clear();
     }
   });
 });

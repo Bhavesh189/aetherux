@@ -114,6 +114,7 @@ pub struct StateStore {
     pub(crate) projected_entity_fields: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     pub(crate) refreshing_entity_bindings: std::sync::atomic::AtomicBool,
     pub(crate) derived_bindings: Mutex<Vec<DerivedBindingSpec>>,
+    pub(crate) written_derived_keys: Mutex<std::collections::HashSet<String>>,
     pub(crate) refreshing_derived_bindings: std::sync::atomic::AtomicBool,
     pub(crate) dirty_derived_keys: Mutex<Vec<String>>,
     /// `UIScreen.command_table`, as amended by `StatePatchOperation.command_key`
@@ -254,6 +255,7 @@ impl StateStore {
         let entities = std::mem::take(&mut *self.entity_bindings.lock_recover());
         let projected = std::mem::take(&mut *self.projected_entity_fields.lock_recover());
         let derived = std::mem::take(&mut *self.derived_bindings.lock_recover());
+        let written_derived = std::mem::take(&mut *self.written_derived_keys.lock_recover());
         let dirty_derived = std::mem::take(&mut *self.dirty_derived_keys.lock_recover());
         let ns_storage = std::mem::take(&mut *self.in_memory_namespace_storage.lock_recover());
         let mcp_guest = self.mcp_app_guest.lock_recover().take();
@@ -271,6 +273,7 @@ impl StateStore {
             entities,
             projected,
             derived,
+            written_derived,
             dirty_derived,
             ns_storage,
             mcp_guest,
@@ -365,6 +368,7 @@ impl StateStore {
             projected_entity_fields: Mutex::new(HashMap::new()),
             refreshing_entity_bindings: std::sync::atomic::AtomicBool::new(false),
             derived_bindings: Mutex::new(Vec::new()),
+            written_derived_keys: Mutex::new(std::collections::HashSet::new()),
             refreshing_derived_bindings: std::sync::atomic::AtomicBool::new(false),
             dirty_derived_keys: Mutex::new(Vec::new()),
             command_table: std::sync::RwLock::new(HashMap::new()),
@@ -537,12 +541,20 @@ impl StateStore {
         ids
     }
 
+    fn fork_detached_with_storage(&self) -> Self {
+        let forked = self.fork_detached();
+        if let Some((cache, ns)) = self.persistent_storage() {
+            forked.bind_persistent_storage(Some(cache), ns);
+        }
+        forked
+    }
+
     /// Resolves the effective request URL (`fetch_url_expr` if set, otherwise
     /// `fetch_url`) of a registered `Resource`, or `None` when the resource is
     /// unknown, disabled (`enabled_expr` is falsy), or resolves to an empty URL.
     pub fn resolve_registered_resource_url(&self, resource_id: String) -> Option<String> {
         let spec = self.resource_specs.lock_recover().get(&resource_id).cloned()?;
-        let eval_store = std::sync::Arc::new(self.fork_detached());
+        let eval_store = std::sync::Arc::new(self.fork_detached_with_storage());
         if !spec.is_enabled(eval_store.clone()) {
             return None;
         }
@@ -559,7 +571,7 @@ impl StateStore {
         if specs.is_empty() {
             return Vec::new();
         }
-        let eval_store = std::sync::Arc::new(self.fork_detached());
+        let eval_store = std::sync::Arc::new(self.fork_detached_with_storage());
         let mut last_urls = self.resource_last_resolved_urls.lock_recover();
         let mut ids = Vec::new();
         for spec in specs {
@@ -626,7 +638,7 @@ impl StateStore {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let eval_store = std::sync::Arc::new(self.fork_detached());
+        let eval_store = std::sync::Arc::new(self.fork_detached_with_storage());
         let mut last_urls = self.resource_last_resolved_urls.lock_recover();
         let mut ids = Vec::new();
         for spec in candidates {
@@ -1028,6 +1040,7 @@ impl StateStore {
         self.entity_bindings.lock_recover().clear();
         self.projected_entity_fields.lock_recover().clear();
         self.derived_bindings.lock_recover().clear();
+        self.written_derived_keys.lock_recover().clear();
         self.dirty_derived_keys.lock_recover().clear();
         let device_exps = self.device_experiments.read_recover().clone();
         let mut keys: Vec<String> = {
@@ -2230,6 +2243,77 @@ mod resource_lifecycle_tests {
             ..Default::default()
         });
         assert!(!store.hydrate_entity_set_from_arena("hydrate_test_plain".to_string()));
+    }
+
+    #[test]
+    fn test_resource_url_and_enabled_expr_read_unloaded_sqlite_storage() {
+        let provider = std::sync::Arc::new(crate::tests::InMemoryStorageProvider::default());
+        let cache = std::sync::Arc::new(crate::layout_cache::LayoutCache::new());
+        cache.initialize_internal(provider, None, None, None).unwrap();
+        cache
+            .db_set_item(
+                "account:alice".to_string(),
+                "feed_enabled".to_string(),
+                "true".to_string(),
+                None,
+            )
+            .unwrap();
+        cache
+            .db_set_item(
+                "account:alice".to_string(),
+                "feed_filter".to_string(),
+                "starred".to_string(),
+                None,
+            )
+            .unwrap();
+
+        let store = StateStore::new();
+        store.set_route_trusted(true);
+        let _ = store.apply_auth_snapshot_json(
+            r#"{"status":"signed_in","account":{"id":"alice","email":"a@example.com"}}"#
+                .to_string(),
+            Some(cache),
+        );
+
+        let mut enabled_expr = expr_rust_proto::Expr::new();
+        enabled_expr.ident_expr_mut().set_name("storage.feed_enabled");
+
+        let mut url_prefix = expr_rust_proto::Expr::new();
+        url_prefix.const_expr_mut().set_string_value("/api/feed?filter=");
+        let mut ident_filter = expr_rust_proto::Expr::new();
+        ident_filter.ident_expr_mut().set_name("storage.feed_filter");
+        let mut url_expr = expr_rust_proto::Expr::new();
+        let mut url_call = url_expr.call_expr_mut();
+        url_call.set_function("_+_");
+        url_call.args_mut().push(url_prefix);
+        url_call.args_mut().push(ident_filter);
+
+        store.register_resource_spec(ResourceSpec {
+            id: "sqlite_feed".to_string(),
+            enabled_expr: Some(enabled_expr),
+            fetch_url_expr: Some(url_expr),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            store.registered_resource_ids_to_fetch_on_mount(),
+            vec!["sqlite_feed".to_string()]
+        );
+        assert_eq!(
+            store.resolve_registered_resource_url("sqlite_feed".to_string()).as_deref(),
+            Some("/api/feed?filter=starred")
+        );
+
+        // Changing a persisted dependency triggers refetch with the persisted URL resolved.
+        store.set_state("storage.feed_filter".to_string(), "unread".to_string());
+        assert_eq!(
+            store.resources_to_refetch_for_changed_keys(vec!["storage.feed_filter".to_string()]),
+            vec!["sqlite_feed".to_string()]
+        );
+        assert_eq!(
+            store.resolve_registered_resource_url("sqlite_feed".to_string()).as_deref(),
+            Some("/api/feed?filter=unread")
+        );
     }
 
     /// A store that renders another origin's app (an origin session, an MCP App guest) keeps its

@@ -325,8 +325,27 @@ final class SseClient {
 
   /// Builds the full subscription [Uri] including `platform=flutter`,
   /// `client_version`, `route`, and `channels`.
+  ///
+  /// The result is always pinned to [baseUri]'s scheme and authority:
+  /// [subscribePath] is a path, so a network-path reference such as
+  /// `//other.example/stream` (or an absolute URL) must not move the
+  /// connection to a different host than the one callers policy-checked.
   Uri buildSubscriptionUri() {
-    final base = baseUri.resolve(subscribePath);
+    final resolved = baseUri.resolve(subscribePath);
+    final base =
+        resolved.scheme == baseUri.scheme &&
+            resolved.host == baseUri.host &&
+            resolved.port == baseUri.port &&
+            resolved.userInfo == baseUri.userInfo
+        ? resolved
+        : Uri(
+            scheme: baseUri.scheme,
+            userInfo: baseUri.userInfo,
+            host: baseUri.host,
+            port: baseUri.hasPort ? baseUri.port : null,
+            path: resolved.path.isEmpty ? '/' : resolved.path,
+            query: resolved.hasQuery ? resolved.query : null,
+          );
     if (verbatimEndpoint && _channels.isEmpty) {
       return base;
     }

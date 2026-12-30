@@ -34,6 +34,7 @@ import {
 
 // Build define: true only in production builds where every route is trusted.
 declare const ALL_ROUTES_TRUSTED: boolean;
+declare const HAS_BLOBS: boolean;
 
 // The client-header `Aether.fetch` this plugin's requests go through.
 installAetherFetch();
@@ -1420,6 +1421,25 @@ export async function executeSingleCommand(
         ),
         ...(files && files.length > 0 ? {files} : {}),
       };
+      if (typeof HAS_BLOBS === 'undefined' || HAS_BLOBS) {
+        const rawBlobId = cmd.blob_id ?? cmd.blobId;
+        if (typeof rawBlobId === 'string' && rawBlobId.length > 0) {
+          if (!isTrusted || Boolean(win.Aether?.mcpApp?.isActive)) {
+            console.debug(
+              '🛡️ [SecurityError] share with blobId is blocked on untrusted route',
+            );
+            break;
+          }
+          shareData.blobId = rawBlobId;
+          if (!win.Aether?.share) {
+            await ensureDevicePlugin();
+          }
+          if (win.Aether?.share) {
+            await win.Aether.share(shareData);
+          }
+          break;
+        }
+      }
       if (!win.Aether?.share && files && files.length > 0) {
         await ensureDevicePlugin();
       }
@@ -3208,14 +3228,17 @@ function isHostRouteTrusted(win: any): boolean {
 }
 
 // A handler may return the `StateDelta` to apply, directly or as a promise.
-function applyHostResultIfDelta(res: unknown): void {
+function applyHostResultIfDelta(
+  res: unknown,
+  options?: {isTrusted?: boolean},
+): void {
   if (
     res &&
     typeof res === 'object' &&
     !Array.isArray(res) &&
     ('operations' in (res as any) || 'stateDelta' in (res as any))
   ) {
-    applyStateDeltaViaStatePlugin(res as Record<string, unknown>);
+    applyStateDeltaViaStatePlugin(res as Record<string, unknown>, options);
   }
 }
 
@@ -3239,6 +3262,14 @@ const hostRegistry = {
   },
   clear(): void {
     hostFunctions.clear();
+  },
+  /** Invokes a host function strictly as an untrusted caller (ignoring route trust). */
+  invokeUntrusted(
+    functionId: string,
+    args?: Record<string, unknown>,
+    isAlive?: () => boolean,
+  ): Promise<unknown> {
+    return callHost(functionId, args, true, isAlive);
   },
   invoke(call: HostFunctionCall, event?: any): unknown {
     const win = typeof window !== 'undefined' ? (window as any) : null;
@@ -3317,85 +3348,93 @@ export type HostApi = ((
  * before resolution. Rejects on validation failure, trust denial, MCP App guest
  * isolation, or handler error.
  */
+function callHost(
+  functionId: string,
+  args?: Record<string, unknown>,
+  forceUntrusted = false,
+  isAlive?: () => boolean,
+): Promise<unknown> {
+  let id: string;
+  try {
+    id = String(functionId == null ? '' : functionId);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  if (!id) {
+    return Promise.reject(
+      makeHostError('Aether.host: functionId must not be empty'),
+    );
+  }
+  if (
+    id.length > MAX_HOST_FUNCTION_ID_BYTES ||
+    hostIdByteLength(id) > MAX_HOST_FUNCTION_ID_BYTES
+  ) {
+    return Promise.reject(
+      makeHostError(
+        `Aether.host: functionId exceeds maximum length of ${MAX_HOST_FUNCTION_ID_BYTES} bytes`,
+      ),
+    );
+  }
+  const win = typeof window !== 'undefined' ? (window as any) : null;
+  if (Boolean(win?.Aether?.mcpApp?.isActive) && id !== 'callTool') {
+    return Promise.reject(
+      makeHostError(
+        'SecurityError: Aether.host is blocked inside MCP App guests',
+      ),
+    );
+  }
+  const isTrusted = !forceUntrusted && isHostRouteTrusted(win);
+  if (!isTrusted && id.startsWith('aether.')) {
+    return Promise.reject(
+      makeHostError(
+        `SecurityError: reserved host function '${id}' is blocked on untrusted routes`,
+      ),
+    );
+  }
+  const entry = hostFunctions.get(id);
+  if (!entry) {
+    console.debug(
+      '⚡ [Aether Actions]',
+      `⚠️ No host function registered for ${JSON.stringify(id)}; skipped.`,
+    );
+    return Promise.resolve(undefined);
+  }
+  if (!isTrusted && !entry.allowUntrusted) {
+    console.debug(
+      '⚡ [Aether Actions]',
+      `🛡️ [Security] Host function ${JSON.stringify(id)} denied on an untrusted route.`,
+    );
+    return Promise.reject(
+      makeHostError(
+        `SecurityError: Host function '${id}' is not callable from an untrusted route`,
+      ),
+    );
+  }
+  const cleanArgs =
+    args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const deltaOpts = isTrusted ? undefined : {isTrusted: false};
+  try {
+    const res = entry.fn({
+      functionId: id,
+      instanceId: '',
+      args: cleanArgs,
+      payload: '',
+      payloadType: '',
+    });
+    return Promise.resolve(res).then((val) => {
+      if (!isAlive || isAlive()) {
+        applyHostResultIfDelta(val, deltaOpts);
+      }
+      return val === null ? undefined : val;
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
 export const host: HostApi = Object.assign(
-  (
-    functionId: string,
-    args?: Record<string, unknown>,
-  ): Promise<unknown> => {
-    let id: string;
-    try {
-      id = String(functionId == null ? '' : functionId);
-    } catch (err) {
-      return Promise.reject(err);
-    }
-    if (!id) {
-      return Promise.reject(
-        makeHostError('Aether.host: functionId must not be empty'),
-      );
-    }
-    if (
-      id.length > MAX_HOST_FUNCTION_ID_BYTES ||
-      hostIdByteLength(id) > MAX_HOST_FUNCTION_ID_BYTES
-    ) {
-      return Promise.reject(
-        makeHostError(
-          `Aether.host: functionId exceeds maximum length of ${MAX_HOST_FUNCTION_ID_BYTES} bytes`,
-        ),
-      );
-    }
-    const win = typeof window !== 'undefined' ? (window as any) : null;
-    if (Boolean(win?.Aether?.mcpApp?.isActive) && id !== 'callTool') {
-      return Promise.reject(
-        makeHostError(
-          'SecurityError: Aether.host is blocked inside MCP App guests',
-        ),
-      );
-    }
-    const isTrusted = isHostRouteTrusted(win);
-    if (!isTrusted && id.startsWith('aether.')) {
-      return Promise.reject(
-        makeHostError(
-          `SecurityError: reserved host function '${id}' is blocked on untrusted routes`,
-        ),
-      );
-    }
-    const entry = hostFunctions.get(id);
-    if (!entry) {
-      console.debug(
-        '⚡ [Aether Actions]',
-        `⚠️ No host function registered for ${JSON.stringify(id)}; skipped.`,
-      );
-      return Promise.resolve(undefined);
-    }
-    if (!isTrusted && !entry.allowUntrusted) {
-      console.debug(
-        '⚡ [Aether Actions]',
-        `🛡️ [Security] Host function ${JSON.stringify(id)} denied on an untrusted route.`,
-      );
-      return Promise.reject(
-        makeHostError(
-          `SecurityError: Host function '${id}' is not callable from an untrusted route`,
-        ),
-      );
-    }
-    const cleanArgs =
-      args && typeof args === 'object' && !Array.isArray(args) ? args : {};
-    try {
-      const res = entry.fn({
-        functionId: id,
-        instanceId: '',
-        args: cleanArgs,
-        payload: '',
-        payloadType: '',
-      });
-      return Promise.resolve(res).then((val) => {
-        applyHostResultIfDelta(val);
-        return val === null ? undefined : val;
-      });
-    } catch (err) {
-      return Promise.reject(err);
-    }
-  },
+  (functionId: string, args?: Record<string, unknown>): Promise<unknown> =>
+    callHost(functionId, args),
   hostRegistry,
 );
 
