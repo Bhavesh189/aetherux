@@ -17,7 +17,7 @@
 use super::*;
 
 #[derive(Debug, Default)]
-pub(super) struct InMemoryStorageProvider {
+pub(crate) struct InMemoryStorageProvider {
     pub(super) map: std::sync::Mutex<
         std::collections::HashMap<
             String,
