@@ -1743,15 +1743,6 @@ void main() {
       makeScript("Aether.write('re_hash', Aether.router.location().hash);"),
     );
     expect(ctrl.stateStore.getString('re_hash'), '#init');
-    // In-page switch reset drops the previous sub-route's stack (no pop leak).
-    await ctrl.actionDispatcher.dispatchAction(
-      makeScript("Aether.router.pushLocation({ hash: '#y' });"),
-    );
-    expect(ctrl.actionDispatcher.canPopLocation.value, isTrue);
-    ctrl.actionDispatcher.resetLocationStackForRoute('/details');
-    expect(ctrl.actionDispatcher.locationStackDepth, 1);
-    expect(ctrl.actionDispatcher.canPopLocation.value, isFalse);
-    expect(ctrl.actionDispatcher.popLocation(), isFalse);
 
     // Untitled intermediate push restores prior trusted title on pop; untrusted push cannot spoof title.
     titles.clear();
@@ -1779,6 +1770,16 @@ void main() {
     expect(ctrl.actionDispatcher.popLocation(), isTrue);
     expect(ctrl.title, isNot('Spoof'));
     expect(titles.contains('Spoof'), isFalse);
+
+    // In-page switch reset drops the previous sub-route's stack (no pop leak).
+    await ctrl.actionDispatcher.dispatchAction(
+      makeScript("Aether.router.pushLocation({ hash: '#y' });"),
+    );
+    expect(ctrl.actionDispatcher.canPopLocation.value, isTrue);
+    ctrl.actionDispatcher.resetLocationStackForRoute('/details');
+    expect(ctrl.actionDispatcher.locationStackDepth, 1);
+    expect(ctrl.actionDispatcher.canPopLocation.value, isFalse);
+    expect(ctrl.actionDispatcher.popLocation(), isFalse);
 
     // Multi-step historyDelta == -2 pops both location entries cleanly.
     final repCtrl = RuntimeController(isTrustedRoute: true);

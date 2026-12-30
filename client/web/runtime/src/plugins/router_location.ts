@@ -640,9 +640,7 @@ export function installRouterLocation(win: any, router: any): () => void {
   router.onLocationChange = (
     cb: (loc: RouterLocation, info: RouterLocationChangeInfo) => void,
   ): (() => void) => {
-    if (typeof cb !== 'function') return () => {};
-    // Bound script-reachable listeners, matching the native subscriber cap.
-    if (listeners.filter((l) => l.active).length >= MAX_LISTENERS) return () => {};
+    if (typeof cb !== 'function' || listeners.length >= MAX_LISTENERS) return () => {};
     ensureCurrent();
     if (canUseBrowserHistory()) bind();
     const entry = {fn: cb, active: true};
