@@ -576,7 +576,12 @@ impl AstEvaluator {
                 let max = self
                     .evaluate_view(args.get(2).ok_or("Missing 3rd argument for clamp")?)?
                     .to_number();
-                Ok(EvaluatedValue::Number(val.clamp(min, max)))
+                let out = if val.is_nan() || min.is_nan() || max.is_nan() {
+                    f64::NAN
+                } else {
+                    val.max(min).min(max)
+                };
+                Ok(EvaluatedValue::Number(out))
             }
             "lerp" => {
                 let a = self

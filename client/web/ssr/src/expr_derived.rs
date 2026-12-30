@@ -931,7 +931,13 @@ fn eval_derived_call(
             let b = eval_args[1].to_number();
             let c = eval_args[2].to_number();
             let out = match func {
-                "clamp" => a.clamp(b, c),
+                "clamp" => {
+                    if a.is_nan() || b.is_nan() || c.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.max(b).min(c)
+                    }
+                }
                 "lerp" => a + (b - a) * c,
                 "smoothstep" => {
                     let span = b - a;
@@ -2305,5 +2311,33 @@ mod tests {
             "distinct comprehension DerivedBindings should not collide in manifest:\n{}",
             artifacts.route_scripts.page_js
         );
+    }
+
+    #[test]
+    fn clamp_with_inverted_bounds_or_nan_does_not_panic() {
+        let state = serde_json::json!({});
+        let env = EvalEnv {
+            state_context: Some(&state),
+            scope_context: None,
+            allow_missing_state: true,
+            is_ssr_scalar: false,
+        };
+        let locals = HashMap::new();
+        let inv = call(None, "clamp", vec![num_const(5.0), num_const(10.0), num_const(3.0)]);
+        assert_eq!(eval_derived(&inv.as_view(), &env, &locals, 0), Some(DerivedVal::Num(3.0)));
+
+        let nan_min = call(
+            None,
+            "clamp",
+            vec![
+                num_const(5.0),
+                call(None, "_/_", vec![num_const(0.0), num_const(0.0)]),
+                num_const(10.0),
+            ],
+        );
+        match eval_derived(&nan_min.as_view(), &env, &locals, 0) {
+            Some(DerivedVal::Num(n)) => assert!(n.is_nan(), "expected NaN, got {n}"),
+            other => panic!("expected DerivedVal::Num(NaN), got {other:?}"),
+        }
     }
 }

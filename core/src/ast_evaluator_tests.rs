@@ -1176,6 +1176,41 @@ mod tests {
         assert_eq!(map.get("is_selected"), Some(&EvaluatedValue::Boolean(true)));
         assert_eq!(map.get("count"), Some(&EvaluatedValue::Number(3.0)));
     }
+
+    #[test]
+    fn test_clamp_inverted_bounds_and_nan_do_not_panic() {
+        let (mut eval, _) = setup();
+        let eval_clamp = |eval: &mut AstEvaluator,
+                          v: serde_json::Value,
+                          lo: serde_json::Value,
+                          hi: serde_json::Value| {
+            let ast = json_to_proto_ast(&json!({
+                "callExpr": { "function": "clamp", "args": [v, lo, hi] }
+            }));
+            eval.evaluate(&ast).unwrap()
+        };
+        let num = |n: f64| json!({ "constExpr": { "doubleValue": n } });
+        let nan_expr = json!({
+            "callExpr": { "function": "/", "args": [num(0.0), num(0.0)] }
+        });
+
+        // Inverted bounds: matches JS Math.min(Math.max(val, min), max).
+        assert_eq!(
+            eval_clamp(&mut eval, num(5.0), num(10.0), num(3.0)),
+            EvaluatedValue::Number(3.0)
+        );
+        // NaN in any position yields NaN without panicking.
+        for (v, lo, hi) in [
+            (nan_expr.clone(), num(0.0), num(10.0)),
+            (num(5.0), nan_expr.clone(), num(10.0)),
+            (num(5.0), num(0.0), nan_expr),
+        ] {
+            match eval_clamp(&mut eval, v, lo, hi) {
+                EvaluatedValue::Number(n) => assert!(n.is_nan(), "expected NaN, got {n}"),
+                other => panic!("expected Number(NaN), got {other:?}"),
+            }
+        }
+    }
 }
 
 /// The binding-language conformance corpus, run against every evaluator of
