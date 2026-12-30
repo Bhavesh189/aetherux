@@ -33,4 +33,5 @@ mod storage_and_scripting_tests;
 
 use class_binding_tests::*;
 use command_tests::*;
+pub(crate) use reactive_state_tests::InMemoryStorageProvider;
 use reactive_state_tests::*;
