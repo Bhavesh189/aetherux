@@ -916,6 +916,39 @@ void main() {
       },
     );
 
+    test('SseClient pins subscription URI to the base authority', () async {
+      final origin = Uri.parse('https://allowed.example');
+      // A subscribePath that is a network-path reference or an absolute URL
+      // must not move the connection off the policy-checked host.
+      for (final path in <String>[
+        '//evil.example/stream?x=1',
+        'https://evil.example/stream?x=1',
+        r'/\evil.example/stream',
+        r'\\evil.example/stream',
+      ]) {
+        final client = SseClient(
+          baseUri: origin,
+          subscribePath: path,
+          channels: const <String>[],
+          verbatimEndpoint: true,
+        );
+        addTearDown(client.close);
+        expect(client.buildSubscriptionUri().host, 'allowed.example');
+        expect(client.buildSubscriptionUri().scheme, 'https');
+      }
+      final normal = SseClient(
+        baseUri: origin,
+        subscribePath: '/api/events?session=abc',
+        channels: const <String>[],
+        verbatimEndpoint: true,
+      );
+      addTearDown(normal.close);
+      expect(
+        normal.buildSubscriptionUri().toString(),
+        'https://allowed.example/api/events?session=abc',
+      );
+    });
+
     test(
       'Boa Aether.subscribe/unsubscribe/dispose integrates end-to-end',
       () async {
