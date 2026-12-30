@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 from typing import Any
 
@@ -410,24 +411,175 @@ def ensure_ios_camera_usage(plist_path: str) -> bool:
   return True
 
 
+def _make_tree_writable(root_dir: str) -> None:
+  """Recursively grants user-write permission under `root_dir` before removal."""
+  if not os.path.isdir(root_dir):
+    return
+  for root, dirs, files in os.walk(root_dir):
+    for name in (*dirs, *files):
+      path = os.path.join(root, name)
+      try:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        if not (mode & stat.S_IWUSR):
+          os.chmod(path, mode | stat.S_IWUSR)
+      except OSError:
+        pass
+  try:
+    mode = stat.S_IMODE(os.lstat(root_dir).st_mode)
+    if not (mode & stat.S_IWUSR):
+      os.chmod(root_dir, mode | stat.S_IWUSR)
+  except OSError:
+    pass
+
+
+def _ensure_within_host_root(path: str, real_root: str, root_label: str) -> str:
+  """Ensures `path` resolves inside `real_root` and returns its real path."""
+  real_path = os.path.realpath(path)
+  try:
+    inside = os.path.commonpath([real_root, real_path]) == real_root
+  except ValueError:
+    inside = False
+  if not inside:
+    raise ValueError(
+        f"Host functions path {path!r} escapes {root_label} via symlink or"
+        " path traversal"
+    )
+  return real_path
+
+
 def stage_flutter_host_functions(abs_app_dir: str, dest_flutter: str) -> None:
-  """Stages `src/host_functions/flutter.dart`, or writes the empty default."""
+  """Stages `src/host_functions/flutter.dart` and/or `flutter/**/*.dart`, or the empty default."""
   host_dir = os.path.join(dest_flutter, "lib", "host")
-  if os.path.exists(host_dir):
+  dest_entry_name = "app_host_functions.dart"
+  dest_file = os.path.join(host_dir, dest_entry_name)
+
+  src_root = os.path.join(abs_app_dir, "src")
+  real_src_root = os.path.realpath(src_root)
+  host_src_root = os.path.join(src_root, "host_functions")
+  if os.path.islink(host_src_root) or os.path.exists(host_src_root):
+    real_host_root = _ensure_within_host_root(
+        host_src_root, real_src_root, "src/"
+    )
+  else:
+    real_host_root = os.path.realpath(host_src_root)
+
+  src = os.path.join(host_src_root, "flutter.dart")
+  single_path: str | None = None
+  if os.path.islink(src) or os.path.exists(src):
+    _ensure_within_host_root(src, real_host_root, "src/host_functions/")
+    if os.path.islink(src) and not os.path.isfile(src):
+      raise ValueError(
+          f"Host functions entry {src!r} is a broken or non-file symlink"
+      )
+    if os.path.isfile(src):
+      single_path = src
+
+  companion_dir = os.path.join(host_src_root, "flutter")
+  dir_files: list[tuple[str, str]] = []
+  seen_lower: dict[str, tuple[str, str]] = {}
+  if single_path is not None:
+    seen_lower[dest_entry_name.lower()] = (
+        "src/host_functions/flutter.dart",
+        dest_entry_name,
+    )
+
+  if os.path.islink(companion_dir) or os.path.exists(companion_dir):
+    real_companion = _ensure_within_host_root(
+        companion_dir, real_host_root, "src/host_functions/"
+    )
+    if os.path.islink(companion_dir) and not os.path.isdir(companion_dir):
+      raise ValueError(
+          f"Host functions directory {companion_dir!r} is a broken or"
+          " non-directory symlink"
+      )
+    if os.path.isdir(companion_dir):
+      visited_dirs = {real_companion}
+      for root, dirs, files in os.walk(companion_dir, followlinks=True):
+        next_dirs: list[str] = []
+        for d in sorted(dirs):
+          d_path = os.path.join(root, d)
+          real_d = _ensure_within_host_root(
+              d_path, real_host_root, "src/host_functions/"
+          )
+          if real_d in visited_dirs:
+            raise ValueError(
+                f"Host functions directory {d_path!r} is a duplicate or cyclic"
+                " symlink"
+            )
+          visited_dirs.add(real_d)
+          next_dirs.append(d)
+        dirs[:] = next_dirs
+        for fname in sorted(files):
+          if not fname.endswith(".dart"):
+            continue
+          f_path = os.path.join(root, fname)
+          _ensure_within_host_root(
+              f_path, real_host_root, "src/host_functions/"
+          )
+          if not os.path.isfile(f_path):
+            raise ValueError(
+                f"Host functions file {f_path!r} is a broken or non-file"
+                " symlink"
+                if os.path.islink(f_path)
+                else f"Host functions file {f_path!r} is not a regular file"
+            )
+          rel = os.path.relpath(f_path, companion_dir)
+          rel_posix = rel.replace(os.sep, "/")
+          key = rel_posix.lower()
+          src_label = f"src/host_functions/flutter/{rel_posix}"
+          if key in seen_lower:
+            prev_label, prev_dest = seen_lower[key]
+            raise ValueError(
+                f"Host functions filename collision between {prev_label!r}"
+                f" (maps to {prev_dest!r}) and {src_label!r}"
+                f" (maps to {rel_posix!r})"
+            )
+          seen_lower[key] = (src_label, rel_posix)
+          dir_files.append((f_path, rel))
+
+  if single_path is None and dir_files:
+    has_entry = any(
+        rel.replace(os.sep, "/") == dest_entry_name for _, rel in dir_files
+    )
+    if not has_entry:
+      raise ValueError(
+          "src/host_functions/flutter/ contains .dart files without"
+          " src/host_functions/flutter.dart or"
+          " src/host_functions/flutter/app_host_functions.dart; add"
+          " app_host_functions.dart defining AppHostFunctions.registerAll"
+          " (or keep flutter.dart as the entry file)"
+      )
+
+  if os.path.islink(host_dir):
+    os.unlink(host_dir)
+  elif os.path.exists(host_dir):
+    _make_tree_writable(host_dir)
     shutil.rmtree(host_dir)
   os.makedirs(host_dir, exist_ok=True)
 
-  src = os.path.join(abs_app_dir, "src", "host_functions", "flutter.dart")
-  dest_file = os.path.join(host_dir, "app_host_functions.dart")
-  if os.path.isfile(src):
-    with open(src, "r", encoding="utf-8") as sf:
+  if single_path is None and not dir_files:
+    with open(dest_file, "w", encoding="utf-8") as df:
+      df.write(dart_default_host_functions())
+    return
+
+  if single_path is not None:
+    with open(single_path, "r", encoding="utf-8") as sf:
       text = rewrite_sdk_imports_for_oss(sf.read())
     with open(dest_file, "w", encoding="utf-8") as df:
       df.write(text)
     print("  ✓ Bundled host functions (src/host_functions/flutter.dart)")
-  else:
-    with open(dest_file, "w", encoding="utf-8") as df:
-      df.write(dart_default_host_functions())
+  if dir_files:
+    for f_path, rel in dir_files:
+      dst_path = os.path.join(host_dir, rel)
+      os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+      with open(f_path, "r", encoding="utf-8") as sf:
+        text = rewrite_sdk_imports_for_oss(sf.read())
+      with open(dst_path, "w", encoding="utf-8") as df:
+        df.write(text)
+    print(
+        f"  ✓ Bundled {len(dir_files)} host function file(s) from"
+        " src/host_functions/flutter/"
+    )
 
 
 def stage_flutter_network_config(

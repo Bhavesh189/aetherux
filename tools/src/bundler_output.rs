@@ -730,21 +730,82 @@ pub(super) fn collect_layout_files_recursive(
 /// script. None of it is a route or an asset.
 pub(super) const HOST_FUNCTIONS_DIR: &str = "host_functions";
 
-/// Compiles `src/host_functions/web.ts`, when the app has one, to
-/// `dist/_aether/scripts/host_functions.<hash>.js` and returns its URL.
-/// A file that cannot be shipped fails the build: a page whose host
+/// Compiles `src/host_functions/web.ts` (or `src/host_functions/web/index.ts`),
+/// when the app has one, to `dist/_aether/scripts/host_functions.<hash>.js` and
+/// returns its URL. Relative imports inside `src/` are bundled into the same
+/// script. A file that cannot be shipped fails the build: a page whose host
 /// functions silently went missing would fail only when a user taps.
 pub(super) fn write_web_host_functions(
     src_root_dir: &Path,
     dist_path: &Path,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let source_path = src_root_dir.join(HOST_FUNCTIONS_DIR).join("web.ts");
-    if !source_path.is_file() {
-        return Ok(None);
+    let host_dir = src_root_dir.join(HOST_FUNCTIONS_DIR);
+    if host_dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        let src_probe =
+            if src_root_dir.as_os_str().is_empty() { Path::new(".") } else { src_root_dir };
+        match (fs::canonicalize(src_probe).ok(), fs::canonicalize(&host_dir).ok()) {
+            (Some(rs), Some(rh)) if !rh.starts_with(&rs) => {
+                return Err(format!(
+                    "❌ {}: AE1061: host_functions directory escapes `src/` via symlink",
+                    host_dir.display()
+                )
+                .into());
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "❌ {}: AE1061: cannot verify host_functions symlink confinement",
+                    host_dir.display()
+                )
+                .into());
+            }
+            (_, None) => {
+                return Err(format!(
+                    "❌ {}: host_functions directory is a broken symlink",
+                    host_dir.display()
+                )
+                .into());
+            }
+            _ => {}
+        }
     }
-    let source = fs::read_to_string(&source_path)?;
-    let js = aether_compiler::compile_web_host_functions(&source)
-        .map_err(|e| format!("❌ {}: {e}", source_path.display()))?;
+    let web_file = host_dir.join("web.ts");
+    let web_index = host_dir.join("web").join("index.ts");
+    for candidate in [&web_file, &web_index] {
+        if candidate.is_dir() {
+            return Err(format!(
+                "❌ {}: expected a file, found a directory",
+                candidate.display()
+            )
+            .into());
+        }
+    }
+    let has_entry = |p: &Path| {
+        p.is_file() || p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let has_file = has_entry(&web_file);
+    let has_index = has_entry(&web_index);
+    if has_file && has_index {
+        return Err(format!(
+            "❌ both {} and {} exist; keep only one web host functions entry point",
+            web_file.display(),
+            web_index.display()
+        )
+        .into());
+    }
+    let source_path = if has_file {
+        web_file
+    } else if has_index {
+        web_index
+    } else {
+        return Ok(None);
+    };
+    let resolver = aether_compiler::DiskFileResolver;
+    let js = aether_compiler::compile_web_host_functions_with_resolver(
+        &source_path,
+        src_root_dir,
+        &resolver,
+    )
+    .map_err(|e| format!("❌ {}: {e}", source_path.display()))?;
     let name = format!("host_functions.{}.js", hash_bytes(js.as_bytes()));
     let scripts_dir = dist_path.join("_aether/scripts");
     fs::create_dir_all(&scripts_dir)?;
