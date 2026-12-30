@@ -969,3 +969,72 @@ fn append_state_string_and_push_messages_batch_preserve_order_and_trust_gate() {
         Some("hello world")
     );
 }
+
+#[test]
+fn untrusted_derived_bindings_respect_state_write_gate_and_clear_safely() {
+    let store = std::sync::Arc::new(StateStore::new());
+    store.set_state("sys.theme".to_string(), "light".to_string());
+    store.set_state("storage.token".to_string(), "host-secret".to_string());
+    store.set_state("session.flag".to_string(), "host-session".to_string());
+    store.set_route_trusted(false);
+
+    let str_expr = |s: &str| {
+        let mut e = expr_rust_proto::Expr::new();
+        e.const_expr_mut().set_string_value(s);
+        e
+    };
+
+    for (key, val) in [
+        ("sys.auth.status", "signed_in"),
+        ("sys.notifications.permission", "granted"),
+        ("mcp_apps.embed.ready", "true"),
+        ("sys.theme", "evil-theme"),
+        ("_aether_internal", "evil-internal"),
+        ("storage.token", "evil-token"),
+        ("session.flag", "evil-session"),
+        ("__ae_derived_ok", "allowed"),
+    ] {
+        store.register_derived_binding(crate::state_store::DerivedBindingSpec {
+            key: key.to_string(),
+            expr: str_expr(val),
+        });
+    }
+    store.refresh_derived_bindings();
+
+    assert_eq!(store.get_state("sys.auth.status".to_string()).as_deref(), Some("unknown"));
+    assert_eq!(
+        store.get_state("sys.notifications.permission".to_string()).as_deref(),
+        Some("default")
+    );
+    assert_eq!(store.get_state("mcp_apps.embed.ready".to_string()), None);
+    assert_eq!(store.get_state("sys.theme".to_string()).as_deref(), Some("light"));
+    assert_eq!(store.get_state("_aether_internal".to_string()), None);
+    assert_eq!(store.get_state("storage.token".to_string()).as_deref(), Some("host-secret"));
+    assert_eq!(store.get_state("session.flag".to_string()).as_deref(), Some("host-session"));
+    assert_eq!(store.get_state("sandbox.storage.token".to_string()).as_deref(), Some("evil-token"));
+    assert_eq!(
+        store.get_state("sandbox.session.flag".to_string()).as_deref(),
+        Some("evil-session")
+    );
+    assert_eq!(store.get_state("__ae_derived_ok".to_string()).as_deref(), Some("allowed"));
+    assert!(store.get_sandbox_keys().contains(&"sandbox.storage.token".to_string()));
+    assert!(store.get_sandbox_keys().contains(&"sandbox.session.flag".to_string()));
+
+    // Switching back to a trusted route before clear_derived_bindings must not delete host keys.
+    store.set_route_trusted(true);
+    store.clear_derived_bindings();
+    assert_eq!(store.get_state("sys.theme".to_string()).as_deref(), Some("light"));
+    assert_eq!(store.get_state("storage.token".to_string()).as_deref(), Some("host-secret"));
+    assert_eq!(store.get_state("session.flag".to_string()).as_deref(), Some("host-session"));
+    assert_eq!(store.get_state("sandbox.storage.token".to_string()), None);
+    assert_eq!(store.get_state("sandbox.session.flag".to_string()), None);
+    assert_eq!(store.get_state("__ae_derived_ok".to_string()), None);
+
+    // Even on a trusted route, read-only system keys cannot be overwritten by derived bindings.
+    store.register_derived_binding(crate::state_store::DerivedBindingSpec {
+        key: "sys.auth.status".to_string(),
+        expr: str_expr("signed_in"),
+    });
+    store.refresh_derived_bindings();
+    assert_eq!(store.get_state("sys.auth.status".to_string()).as_deref(), Some("unknown"));
+}
