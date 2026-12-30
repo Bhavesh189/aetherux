@@ -768,6 +768,130 @@ final class SseClientTests: XCTestCase {
     AetherUXSdk.dispatchNativePluginCall(call: resp.pluginCalls[0], context: untrustedCtx)
     XCTAssertEqual(SseSubscriptionRegistry.shared.activeCount(for: untrustedStore), 0)
   }
+
+  func testExplicitEndpointVerbatimNoReconnectAndLoopback() throws {
+    let savedDev = RuntimeEnv.shared.isDevMode
+    let savedPolicy = RuntimeEnv.shared.appPolicy
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [StreamingURLProtocol.self]
+    SseSubscriptionRegistry.shared.sessionConfiguration = config
+    let store = StateStore()
+    let engine = AotEngine(stateStore: store, layoutCache: nil)
+    defer {
+      RuntimeEnv.shared.isDevMode = savedDev
+      RuntimeEnv.shared.appPolicy = savedPolicy
+      SseSubscriptionRegistry.shared.sessionConfiguration = .default
+      SseSubscriptionRegistry.shared.closeAll(for: store)
+      RouteTrustRegistry.shared.unregister(store)
+      StreamingURLProtocol.reset()
+    }
+    RuntimeEnv.shared.isDevMode = false
+    RuntimeEnv.shared.appPolicy = ClientAppPolicy(
+      devHost: false, externalAllow: [], perOriginTrust: false)
+
+    let wire =
+      "event: step\ndata: {\"pct\":50}\n\n"
+      + "event: done\ndata: ok\n\n"
+      + "event: message\ndata: {\"dynamic_state\":{\"injected\":\"bad\"}}\n\n"
+    StreamingURLProtocol.install { _ in
+      StreamingURLProtocol.Script(chunks: [Data(wire.utf8)], finish: true)
+    }
+
+    let endpoint = "http://127.0.0.1:4311/jobs/5/events?k=1"
+    let script = """
+      globalThis.__expEvs = [];
+      Aether.subscribe({
+        endpoint: '\(endpoint)',
+        reconnect: false,
+        onEvent: function(ev) {
+          globalThis.__expEvs.push(ev.event + ':' + ev.data);
+          Aether.write('exp.evs', globalThis.__expEvs.join('|'));
+        },
+        onError: function(e) { Aether.write('exp.err', e.name); },
+        onClose: function() { Aether.write('exp.closed', 'yes'); },
+      });
+      """
+    let resData = engine.evaluateScriptSandboxedInRowScope(
+      script: script, namespaceId: "sse-exp-test", isTrusted: true, allowedRpc: ["*"],
+      rowScope: Data())
+    let resp = try ClientScriptExecutionResponse(serializedBytes: resData)
+    XCTAssertEqual(resp.pluginCalls.count, 1)
+    XCTAssertTrue(resp.pluginCalls[0].request == .sseSubscribe({
+      var expected = ClientPluginCall.SseSubscribeRequest()
+      expected.subscriptionID = resp.pluginCalls[0].callbackID
+      expected.channels = []
+      expected.endpoint = endpoint
+      expected.noReconnect = true
+      return expected
+    }()))
+
+    // Denied by default in release mode without allowLoopbackHttp.
+    let deniedCtx = PluginCallContext(
+      engine: engine, trust: .hostOwned, stateStore: store, namespace: "sse-exp-test")
+    AetherUXSdk.dispatchNativePluginCall(call: resp.pluginCalls[0], context: deniedCtx)
+    waitUntil("denied SSE error") { store.getState(key: "exp.err") == "SecurityError" }
+    XCTAssertEqual(StreamingURLProtocol.requestCount(host: "127.0.0.1"), 0)
+
+    // Allowed with allowLoopbackHttp = true: verbatim URL, plain-text + custom events, no reconnect.
+    let resData2 = engine.evaluateScriptSandboxedInRowScope(
+      script: script, namespaceId: "sse-exp-test", isTrusted: true, allowedRpc: ["*"],
+      rowScope: Data())
+    let resp2 = try ClientScriptExecutionResponse(serializedBytes: resData2)
+    let okTrust = RouteTrust(isTrusted: true, allowLoopbackHttp: true)
+    RouteTrustRegistry.shared.register(okTrust, for: store)
+    let okCtx = PluginCallContext(
+      engine: engine, trust: okTrust, stateStore: store, namespace: "sse-exp-test")
+    AetherUXSdk.dispatchNativePluginCall(call: resp2.pluginCalls[0], context: okCtx)
+
+    waitUntil("explicit SSE events and close") {
+      store.getState(key: "exp.closed") == "yes"
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+    let reqs = StreamingURLProtocol.recordedRequests(host: "127.0.0.1")
+    XCTAssertEqual(reqs.count, 1)
+    XCTAssertEqual(reqs.first?.url?.absoluteString, endpoint)
+    XCTAssertEqual(
+      store.getState(key: "exp.evs"),
+      "step:{\"pct\":50}|done:ok|message:{\"dynamic_state\":{\"injected\":\"bad\"}}")
+    XCTAssertNil(store.getState(key: "injected"))
+    XCTAssertEqual(SseSubscriptionRegistry.shared.activeCount(for: store), 0)
+
+    // 3. https -> http redirect downgrade surfaces SecurityError and stops without retrying
+    //    (even when reconnect defaults to true).
+    let redirHost = "sse-redir.example"
+    StreamingURLProtocol.install { req in
+      if req.url?.host == redirHost {
+        return StreamingURLProtocol.Script(
+          status: 302,
+          chunks: [],
+          finish: true,
+          redirectTo: URL(string: "http://127.0.0.1:4311/jobs/5/events"))
+      }
+      return StreamingURLProtocol.Script(chunks: [], finish: true)
+    }
+    let redirScript = """
+      Aether.subscribe({
+        endpoint: 'https://\(redirHost)/start',
+        onError: function(e) { Aether.write('exp.rd_err', e.name); },
+        onClose: function() { Aether.write('exp.rd_closed', 'yes'); },
+      });
+      """
+    let rdData = engine.evaluateScriptSandboxedInRowScope(
+      script: redirScript, namespaceId: "sse-exp-test", isTrusted: true, allowedRpc: ["*"],
+      rowScope: Data())
+    let rdResp = try ClientScriptExecutionResponse(serializedBytes: rdData)
+    AetherUXSdk.dispatchNativePluginCall(call: rdResp.pluginCalls[0], context: okCtx)
+    waitUntil("SSE redirect downgrade error and close") {
+      store.getState(key: "exp.rd_err") == "SecurityError"
+        && store.getState(key: "exp.rd_closed") == "yes"
+    }
+    XCTAssertEqual(store.getState(key: "exp.rd_err"), "SecurityError")
+    XCTAssertEqual(store.getState(key: "exp.rd_closed"), "yes")
+    Thread.sleep(forTimeInterval: 0.05)
+    XCTAssertEqual(StreamingURLProtocol.requestCount(host: redirHost), 1)
+    XCTAssertEqual(StreamingURLProtocol.requestCount(host: "127.0.0.1"), 0)
+    XCTAssertEqual(SseSubscriptionRegistry.shared.activeCount(for: store), 0)
+  }
 }
 
 // MARK: - Streaming URLProtocol stub
@@ -783,6 +907,7 @@ final class StreamingURLProtocol: URLProtocol {
     var chunks: [Data] = []
     /// `true` ends the response after the chunks; `false` keeps it open.
     var finish: Bool = true
+    var redirectTo: URL? = nil
   }
 
   private static let lock = NSLock()
@@ -859,9 +984,16 @@ final class StreamingURLProtocol: URLProtocol {
       return
     }
     let script = provider(request)
+    var headers = ["Content-Type": script.contentType]
+    if let target = script.redirectTo {
+      headers["Location"] = target.absoluteString
+    }
     let response = HTTPURLResponse(
-      url: url, statusCode: script.status, httpVersion: nil,
-      headerFields: ["Content-Type": script.contentType])!
+      url: url, statusCode: script.status, httpVersion: nil, headerFields: headers)!
+    if let target = script.redirectTo {
+      client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+      return
+    }
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     for chunk in script.chunks {
       client?.urlProtocol(self, didLoad: chunk)
