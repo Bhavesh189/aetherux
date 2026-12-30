@@ -820,6 +820,10 @@ pub fn write_plugin_call(buf: &mut Vec<u8>, call: lp::PluginCallView<'_>) {
                 write_str(buf, v.as_bytes());
             }
             write_str(buf, hf.body().as_bytes());
+            write_i32(buf, hf.timeout_ms() as i32);
+            write_i32(buf, hf.max_bytes() as i32);
+            write_str(buf, hf.request_id().as_bytes());
+            write_str(buf, hf.cache_mode().as_bytes());
         }
         RequestOneof::Clipboard(clip) => {
             write_byte(buf, 13);
@@ -882,6 +886,10 @@ pub fn write_plugin_call(buf: &mut Vec<u8>, call: lp::PluginCallView<'_>) {
             write_byte(buf, 23);
             write_str(buf, hi.function_id().as_bytes());
             write_str(buf, hi.args_json().as_bytes());
+        }
+        RequestOneof::HttpAbort(ha) => {
+            write_byte(buf, 24);
+            write_str(buf, ha.request_id().as_bytes());
         }
         _ => write_byte(buf, 0),
     }
@@ -971,7 +979,34 @@ pub fn encode_plugin_result_from_cursor(cursor_bytes: &[u8]) -> Option<Vec<u8>> 
             let mut http = lp::HttpFetchResponse::new();
             http.set_status(status);
             http.set_body(body);
-            res.set_http(http);
+            let mut headers_exceeded = false;
+            if r.bytes.len().saturating_sub(r.pos) >= 4 {
+                let count = r.read_i32()?.max(0) as usize;
+                if count > crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADERS {
+                    headers_exceeded = true;
+                } else {
+                    let mut total_bytes: usize = 0;
+                    for _ in 0..count {
+                        let k = r.read_str()?;
+                        let v = r.read_str()?;
+                        total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+                        if total_bytes > crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADER_BYTES {
+                            headers_exceeded = true;
+                            break;
+                        }
+                        http.headers_mut().insert(k, v);
+                    }
+                }
+            }
+            if headers_exceeded {
+                res.set_error(format!(
+                    "Response headers exceed maximum limit ({} headers / {} bytes)",
+                    crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADERS,
+                    crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADER_BYTES,
+                ));
+            } else {
+                res.set_http(http);
+            }
         }
         5 => {
             let text = r.read_str()?;

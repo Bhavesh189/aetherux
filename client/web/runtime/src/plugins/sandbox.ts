@@ -25,6 +25,7 @@ import {
   PluginContext,
   appAssetUrl,
   hasTransientUserActivation,
+  isForbiddenActionRequestHeader,
   isRpcAllowed,
   isRuntimeRouteTrusted,
   navigateSafe,
@@ -79,6 +80,9 @@ interface HostRpcPayload {
     method?: string;
     headers?: HeadersInit;
     body?: unknown;
+    timeoutMs?: number;
+    maxBytes?: number;
+    cache?: string;
   };
   type?: string;
   text?: string;
@@ -358,6 +362,14 @@ export class IframeSandbox {
         timer: ReturnType<typeof setTimeout>;
       }
     >();
+    const inFlightFetches = new Map<
+      string,
+      {
+        controller: AbortController | null;
+        timer: ReturnType<typeof setTimeout> | null;
+        aborted: boolean;
+      }
+    >();
     const routeScripts: string[] = [];
     const loadedRoutes = new Set<string>();
     let queue: Array<() => void> = [];
@@ -567,6 +579,20 @@ export class IframeSandbox {
           }
           break;
         }
+        case 'FETCH_ABORT': {
+          const {rpcId} = rpc;
+          if (!rpcId) break;
+          const active = inFlightFetches.get(rpcId);
+          if (active) {
+            inFlightFetches.delete(rpcId);
+            active.aborted = true;
+            if (active.timer !== null) clearTimeout(active.timer);
+            try {
+              active.controller?.abort();
+            } catch {}
+          }
+          break;
+        }
         case 'FETCH': {
           const {rpcId} = rpc;
           const url = p.url || '';
@@ -588,42 +614,262 @@ export class IframeSandbox {
             break;
           }
           const opts = p.options;
-          const cleanOpts: RequestInit = {
-            method: opts?.method || 'GET',
-            headers: opts?.headers || {},
-            credentials: 'omit',
-            mode: 'cors',
-          };
-          if (opts?.body) {
-            cleanOpts.body =
-              typeof opts.body === 'object'
-                ? JSON.stringify(opts.body)
-                : String(opts.body);
+          const rawCache =
+            typeof opts?.cache === 'string'
+              ? opts.cache.trim().toLowerCase()
+              : '';
+          if (
+            rawCache &&
+            rawCache !== 'default' &&
+            rawCache !== 'no-store' &&
+            rawCache !== 'no-cache'
+          ) {
+            postToGuest({
+              type: AE.IPC_FETCH_RESPONSE,
+              rpcId,
+              success: false,
+              error: `fetch: unsupported cache mode '${opts?.cache}'`,
+            });
+            break;
+          }
+          const MAX_TIMEOUT = 300_000;
+          const MAX_BYTES_CAP = 256 * 1024;
+          const MAX_RESPONSE_HEADERS = 128;
+          const MAX_RESPONSE_HEADER_BYTES = 32 * 1024;
+          const cleanHeaders: Record<string, string> = {};
+          let method = 'GET';
+          let serializedBody: string | undefined;
+          let timeoutMs = 0;
+          let maxBytes = MAX_BYTES_CAP;
+          try {
+            if (opts?.method !== undefined && opts.method !== null && opts.method !== '') {
+              method = String(opts.method);
+            }
+            if (opts?.headers && typeof opts.headers === 'object') {
+              const entries = Array.isArray(opts.headers)
+                ? opts.headers
+                : Object.entries(opts.headers as Record<string, string>);
+              for (const entry of entries) {
+                if (!Array.isArray(entry) || entry.length < 2) {
+                  throw new TypeError(
+                    'fetch: header entry must be a [name, value] pair',
+                  );
+                }
+                const [k, v] = entry;
+                const keyStr = String(k);
+                const lower = keyStr.trim().toLowerCase();
+                if (
+                  lower !== 'x-aether-rollback-id' &&
+                  !isForbiddenActionRequestHeader(lower)
+                ) {
+                  cleanHeaders[keyStr] = String(v);
+                }
+              }
+            }
+            const rawTimeout = Number(opts?.timeoutMs);
+            timeoutMs =
+              Number.isFinite(rawTimeout) && rawTimeout > 0
+                ? Math.min(Math.max(1, Math.floor(rawTimeout)), MAX_TIMEOUT)
+                : 0;
+            const rawMax = Number(opts?.maxBytes);
+            maxBytes =
+              Number.isFinite(rawMax) && rawMax > 0
+                ? Math.min(Math.max(1, Math.floor(rawMax)), MAX_BYTES_CAP)
+                : MAX_BYTES_CAP;
+            if (opts?.body) {
+              serializedBody =
+                typeof opts.body === 'object'
+                  ? JSON.stringify(opts.body)
+                  : String(opts.body);
+            }
+          } catch (err: unknown) {
+            postToGuest({
+              type: AE.IPC_FETCH_RESPONSE,
+              rpcId,
+              success: false,
+              error: String((err as Error)?.message || err),
+            });
+            break;
           }
           if (
-            typeof window !== 'undefined' &&
-            typeof window.fetch === 'function'
+            typeof window === 'undefined' ||
+            typeof window.fetch !== 'function'
           ) {
-            window
-              .fetch(url, cleanOpts)
-              .then(async (res) =>
-                postToGuest({
-                  type: AE.IPC_FETCH_RESPONSE,
-                  rpcId,
-                  success: true,
-                  status: res.status,
-                  body: await res.text(),
-                }),
-              )
-              .catch((err: unknown) =>
+            break;
+          }
+          const controller =
+            typeof AbortController === 'function'
+              ? new AbortController()
+              : null;
+          const active: {
+            controller: AbortController | null;
+            timer: ReturnType<typeof setTimeout> | null;
+            aborted: boolean;
+          } = {controller, timer: null, aborted: false};
+          const prevActive = inFlightFetches.get(rpcId);
+          if (prevActive) {
+            prevActive.aborted = true;
+            if (prevActive.timer !== null) clearTimeout(prevActive.timer);
+            try {
+              prevActive.controller?.abort();
+            } catch {}
+          }
+          inFlightFetches.set(rpcId, active);
+          let timedOut = false;
+          if (timeoutMs > 0) {
+            active.timer = setTimeout(() => {
+              timedOut = true;
+              try {
+                controller?.abort();
+              } catch {}
+            }, timeoutMs);
+          }
+          const finishFetch = () => {
+            if (active.timer !== null) {
+              clearTimeout(active.timer);
+              active.timer = null;
+            }
+            if (inFlightFetches.get(rpcId) === active) {
+              inFlightFetches.delete(rpcId);
+            }
+          };
+          const cleanOpts: RequestInit = {
+            method,
+            headers: cleanHeaders,
+            credentials: 'omit',
+            mode: 'cors',
+            ...(rawCache ? {cache: rawCache as RequestCache} : {}),
+            ...(controller ? {signal: controller.signal} : {}),
+            ...(serializedBody !== undefined ? {body: serializedBody} : {}),
+          };
+          let fetchPromise: Promise<Response>;
+          try {
+            fetchPromise = window.fetch(url, cleanOpts);
+          } catch (err: unknown) {
+            finishFetch();
+            if (!active.aborted) {
+              postToGuest({
+                type: AE.IPC_FETCH_RESPONSE,
+                rpcId,
+                success: false,
+                error: String((err as Error)?.message || err),
+              });
+            }
+            break;
+          }
+          const utf8ByteLen = (s: string) =>
+            typeof TextEncoder !== 'undefined'
+              ? new TextEncoder().encode(s).byteLength
+              : s.length;
+          fetchPromise
+            .then(async (res) => {
+                const respHeaders: Record<string, string> = {};
+                let headerCount = 0;
+                let headerBytes = 0;
+                res.headers?.forEach?.((value: string, key: string) => {
+                  headerCount += 1;
+                  headerBytes += utf8ByteLen(key) + utf8ByteLen(value);
+                  if (
+                    headerCount > MAX_RESPONSE_HEADERS ||
+                    headerBytes > MAX_RESPONSE_HEADER_BYTES
+                  ) {
+                    return;
+                  }
+                  const lower = key.trim().toLowerCase();
+                  if (
+                    lower &&
+                    lower !== 'set-cookie' &&
+                    lower !== 'set-cookie2'
+                  ) {
+                    respHeaders[lower] = value;
+                  }
+                });
+                if (
+                  headerCount > MAX_RESPONSE_HEADERS ||
+                  headerBytes > MAX_RESPONSE_HEADER_BYTES
+                ) {
+                  try {
+                    controller?.abort();
+                  } catch {}
+                  throw new Error(
+                    `Response headers exceed maximum limit (${MAX_RESPONSE_HEADERS} headers / ${MAX_RESPONSE_HEADER_BYTES} bytes)`,
+                  );
+                }
+                const clHeader = res.headers?.get?.('content-length');
+                if (clHeader !== null && clHeader !== undefined) {
+                  const cl = Number(clHeader);
+                  if (Number.isFinite(cl) && cl > maxBytes) {
+                    try {
+                      controller?.abort();
+                    } catch {}
+                    throw new Error(
+                      `Response exceeds maxBytes (${maxBytes} bytes)`,
+                    );
+                  }
+                }
+                let bodyText = '';
+                if (res.body && typeof res.body.getReader === 'function') {
+                  const reader = res.body.getReader();
+                  const chunks: Uint8Array[] = [];
+                  let total = 0;
+                  while (true) {
+                    const {done, value} = await reader.read();
+                    if (done) break;
+                    if (value) {
+                      total += value.byteLength;
+                      if (total > maxBytes) {
+                        try {
+                          await reader.cancel();
+                        } catch {}
+                        throw new Error(
+                          `Response exceeds maxBytes (${maxBytes} bytes)`,
+                        );
+                      }
+                      chunks.push(value);
+                    }
+                  }
+                  const merged = new Uint8Array(total);
+                  let offset = 0;
+                  for (const c of chunks) {
+                    merged.set(c, offset);
+                    offset += c.byteLength;
+                  }
+                  bodyText = new TextDecoder().decode(merged);
+                } else {
+                  const rawText = await res.text();
+                  const byteLen = utf8ByteLen(rawText);
+                  if (byteLen > maxBytes) {
+                    throw new Error(
+                      `Response exceeds maxBytes (${maxBytes} bytes)`,
+                    );
+                  }
+                  bodyText = rawText;
+                }
+                finishFetch();
+                if (!active.aborted) {
+                  postToGuest({
+                    type: AE.IPC_FETCH_RESPONSE,
+                    rpcId,
+                    success: true,
+                    status: res.status,
+                    body: bodyText,
+                    headers: respHeaders,
+                  });
+                }
+              })
+              .catch((err: unknown) => {
+                finishFetch();
+                if (active.aborted) return;
+                const msg = timedOut
+                  ? 'TimeoutError: The operation timed out.'
+                  : String((err as Error)?.message || err);
                 postToGuest({
                   type: AE.IPC_FETCH_RESPONSE,
                   rpcId,
                   success: false,
-                  error: String((err as Error)?.message || err),
-                }),
-              );
-          }
+                  error: msg,
+                });
+              });
           break;
         }
         default:
@@ -692,6 +938,17 @@ export class IframeSandbox {
       this.derives = false;
       this.epoch++;
       queue = [];
+      if (inFlightFetches.size > 0) {
+        const staleFetches = Array.from(inFlightFetches.values());
+        inFlightFetches.clear();
+        for (const f of staleFetches) {
+          f.aborted = true;
+          if (f.timer !== null) clearTimeout(f.timer);
+          try {
+            f.controller?.abort();
+          } catch {}
+        }
+      }
       if (pending.size > 0) {
         const stale = Array.from(pending.values());
         pending.clear();

@@ -418,6 +418,12 @@ private fun dispatchNativePluginCallWithDepth(
       ClientPluginCall.RequestCase.TIMER_CLEAR -> {
         activeTimers.remove(call.timerClear.timerId)?.cancel()
       }
+      ClientPluginCall.RequestCase.HTTP_ABORT -> {
+        val reqId = call.httpAbort.requestId
+        if (reqId.isNotEmpty()) {
+          ActiveFetchRegistry.cancel(stateStore, reqId)
+        }
+      }
       ClientPluginCall.RequestCase.HTTP_FETCH -> {
         val req = call.httpFetch
         val urlStr = req.url
@@ -427,65 +433,315 @@ private fun dispatchNativePluginCallWithDepth(
               "No Aether server base URL is configured for a relative fetch URL"
             )
         val isGuest = McpAppGuestRegistry.isGuest(stateStore)
-        if (
-          !McpAppGuestRegistry.isOutboundRpcAllowed(urlStr, resolvedUrl, viewportState, stateStore)
-        ) {
-          Log.w("Script blocked from a non-allowlisted fetch.")
-          val reason =
-            if (isGuest) {
-              "SecurityError: Network request to '$resolvedUrl' is blocked by MCP App connectDomains"
-            } else {
-              "SecurityError: Network request to '$resolvedUrl' is blocked by RPC allowlist"
-            }
-          resolvePluginOnJsThread(engine, pluginError(callbackId, reason), scope)
-          return
-        }
-        // https only, on every route, as iOS's `ScriptFetchPolicy`; plain http only in a
-        // debuggable build.
-        if (isInsecureUntrustedRequest(resolvedUrl, trusted = false)) {
-          Log.w("Script blocked from a plain-http fetch.")
-          resolvePluginOnJsThread(
-            engine,
-            pluginError(callbackId, "SecurityError: $INSECURE_URL_MESSAGE"),
-            scope,
-          )
-          return
-        }
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        val initialScheme =
           try {
-            val url = java.net.URL(resolvedUrl)
-            val conn = urlConnectionFactory(url)
-            conn.requestMethod = req.method.ifEmpty { "GET" }
-            // The allowlist was checked against this URL only: a redirect could take an
-            // untrusted or guest request anywhere, so it is not followed (the 3xx reaches the
-            // script).
-            if (!isTrusted || isGuest) conn.instanceFollowRedirects = false
-            for ((k, v) in req.headersMap) {
-              if (!isForbiddenScriptRequestHeader(k)) conn.setRequestProperty(k, v)
-            }
-            val body = req.body
-            if (
-              body.isNotEmpty() && (conn.requestMethod == "POST" || conn.requestMethod == "PUT")
-            ) {
-              conn.doOutput = true
-              conn.outputStream.use { os -> os.write(body.toByteArray()) }
-            }
-            val responseCode = conn.responseCode
-            val responseText =
-              try {
-                conn.inputStream.bufferedReader().use { it.readText() }
-              } catch (e: Exception) {
-                conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            URL(resolvedUrl).protocol.lowercase()
+          } catch (_: Exception) {
+            resolvePluginOnJsThread(engine, pluginError(callbackId, "Invalid url parameters"), scope)
+            return
+          }
+        val initialDenial =
+          scriptFetchDenialReason(
+            rawUrl = urlStr,
+            resolvedUrl = resolvedUrl,
+            initialScheme = initialScheme,
+            viewportState = viewportState,
+            stateStore = stateStore,
+            isTrusted = isTrusted,
+            isGuest = isGuest,
+          )
+        if (initialDenial != null) {
+          Log.w("Script fetch blocked: $initialDenial")
+          resolvePluginOnJsThread(engine, pluginError(callbackId, initialDenial), scope)
+          return
+        }
+        val effectiveTimeout =
+          if (req.timeoutMs > 0) req.timeoutMs.coerceAtMost(MAX_FETCH_TIMEOUT_MS)
+          else DEFAULT_FETCH_TIMEOUT_MS
+        val effectiveMaxBytes =
+          if (req.maxBytes > 0) req.maxBytes.coerceAtMost(MAX_HOST_INVOKE_VALUE_BYTES)
+          else MAX_HOST_INVOKE_VALUE_BYTES
+        val reqId = req.requestId.ifEmpty { callbackId }
+        val cacheMode = req.cacheMode.trim().lowercase()
+        val active = ActiveFetch()
+        val deadlineNanos = System.nanoTime() + effectiveTimeout.toLong() * 1_000_000L
+        fun remainingTimeoutMs(): Int? {
+          val remNanos = deadlineNanos - System.nanoTime()
+          if (remNanos <= 0L) return null
+          return ((remNanos + 999_999L) / 1_000_000L).toInt().coerceIn(1, effectiveTimeout)
+        }
+        val job =
+          scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+              var currentUrl = resolvedUrl
+              var currentMethod = req.method.ifEmpty { "GET" }.uppercase()
+              var currentBody = req.body
+              var sawHttps = initialScheme == "https"
+              val currentHeaders = LinkedHashMap<String, String>()
+              for ((k, v) in req.headersMap) {
+                if (!isForbiddenScriptRequestHeader(k)) {
+                  currentHeaders[k] = v
+                }
               }
+              for (hop in 0..MAX_FETCH_REDIRECTS) {
+                if (active.aborted) return@launch
+                val remMs =
+                  remainingTimeoutMs()
+                    ?: throw java.net.SocketTimeoutException("The operation timed out.")
+                val parsedCurrent = URL(currentUrl)
+                if (parsedCurrent.protocol.equals("https", ignoreCase = true)) sawHttps = true
+                val conn = urlConnectionFactory(parsedCurrent)
+                active.conn = conn
+                if (active.aborted || active.timedOut) {
+                  conn.disconnect()
+                  if (active.timedOut && !active.aborted) {
+                    throw java.net.SocketTimeoutException("The operation timed out.")
+                  }
+                  return@launch
+                }
+                conn.requestMethod = currentMethod
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = remMs
+                conn.readTimeout = remMs
+                var hasCacheControl = false
+                for ((k, v) in currentHeaders) {
+                  if (k.trim().equals("cache-control", ignoreCase = true)) hasCacheControl = true
+                  conn.setRequestProperty(k, v)
+                }
+                if (cacheMode == "no-store" || cacheMode == "no-cache") {
+                  conn.useCaches = false
+                  if (!hasCacheControl) conn.setRequestProperty("Cache-Control", cacheMode)
+                }
+                if (
+                  currentBody.isNotEmpty() &&
+                    currentMethod in setOf("POST", "PUT", "PATCH", "DELETE")
+                ) {
+                  conn.doOutput = true
+                  conn.outputStream.use { os -> os.write(currentBody.toByteArray(Charsets.UTF_8)) }
+                }
+                val responseCode = conn.responseCode
+                if (responseCode in setOf(301, 302, 303, 307, 308) && !isGuest) {
+                  val location = conn.getHeaderField("Location")
+                  if (!location.isNullOrEmpty() && hop < MAX_FETCH_REDIRECTS) {
+                    val parsedNext =
+                      try {
+                        URL(parsedCurrent, location)
+                      } catch (_: Exception) {
+                        null
+                      }
+                    if (parsedNext != null) {
+                      val nextUrl = parsedNext.toString()
+                      val effectiveScheme = if (sawHttps) "https" else initialScheme
+                      val hopDenial =
+                        scriptFetchDenialReason(
+                          rawUrl = nextUrl,
+                          resolvedUrl = nextUrl,
+                          initialScheme = effectiveScheme,
+                          viewportState = viewportState,
+                          stateStore = stateStore,
+                          isTrusted = isTrusted,
+                          isGuest = false,
+                        )
+                      if (hopDenial == null) {
+                        conn.disconnect()
+                        active.conn = null
+                        if (!sameHttpOrigin(parsedCurrent, parsedNext)) {
+                          currentHeaders.keys.removeAll {
+                            it.trim().lowercase() in crossOriginStrippedHeaders
+                          }
+                        }
+                        if (parsedNext.protocol.equals("https", ignoreCase = true)) sawHttps = true
+                        currentUrl = nextUrl
+                        if (
+                          responseCode in setOf(301, 302, 303) &&
+                            currentMethod !in setOf("GET", "HEAD")
+                        ) {
+                          currentMethod = "GET"
+                          currentBody = ""
+                          currentHeaders.keys.removeAll {
+                            it.trim().lowercase() in redirectGetStrippedBodyHeaders
+                          }
+                        }
+                        continue
+                      }
+                      Log.w("Script fetch redirect blocked: $hopDenial")
+                    }
+                  }
+                }
+                val responseHeaders = LinkedHashMap<String, String>()
+                val rawHeaders = conn.headerFields
+                if (rawHeaders != null) {
+                  var headerCount = 0
+                  var headerBytes = 0L
+                  for ((k, values) in rawHeaders) {
+                    if (k == null) continue
+                    val valueList = values.orEmpty()
+                    headerCount += valueList.size.coerceAtLeast(1)
+                    val joined = valueList.joinToString(", ")
+                    headerBytes +=
+                      k.toByteArray(Charsets.UTF_8).size.toLong() +
+                        joined.toByteArray(Charsets.UTF_8).size.toLong()
+                    if (
+                      headerCount > MAX_FETCH_RESPONSE_HEADERS ||
+                        headerBytes > MAX_FETCH_RESPONSE_HEADER_BYTES.toLong()
+                    ) {
+                      conn.disconnect()
+                      if (!active.aborted && !active.timedOut) {
+                        resolvePluginOnJsThread(
+                          engine,
+                          pluginError(
+                            callbackId,
+                            "Response headers exceed maximum limit ($MAX_FETCH_RESPONSE_HEADERS headers / $MAX_FETCH_RESPONSE_HEADER_BYTES bytes)",
+                          ),
+                          scope,
+                        )
+                      } else if (active.timedOut && !active.aborted) {
+                        throw java.net.SocketTimeoutException("The operation timed out.")
+                      }
+                      return@launch
+                    }
+                    val lower = k.trim().lowercase()
+                    if (lower.isEmpty() || lower == "set-cookie" || lower == "set-cookie2") {
+                      continue
+                    }
+                    responseHeaders[lower] = joined
+                  }
+                }
+                val contentLen = conn.contentLengthLong
+                if (contentLen > effectiveMaxBytes.toLong()) {
+                  conn.disconnect()
+                  if (!active.aborted && !active.timedOut) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(callbackId, "Response exceeds maxBytes ($effectiveMaxBytes bytes)"),
+                      scope,
+                    )
+                  } else if (active.timedOut && !active.aborted) {
+                    throw java.net.SocketTimeoutException("The operation timed out.")
+                  }
+                  return@launch
+                }
+                val stream =
+                  try {
+                    conn.inputStream
+                  } catch (_: Exception) {
+                    conn.errorStream
+                  }
+                val responseBytes =
+                  if (stream == null) {
+                    ByteArray(0)
+                  } else {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    stream.use { input ->
+                      while (true) {
+                        if (active.aborted) return@launch
+                        if (active.timedOut || remainingTimeoutMs() == null) {
+                          throw java.net.SocketTimeoutException("The operation timed out.")
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > effectiveMaxBytes) {
+                          conn.disconnect()
+                          if (!active.aborted && !active.timedOut) {
+                            resolvePluginOnJsThread(
+                              engine,
+                              pluginError(
+                                callbackId,
+                                "Response exceeds maxBytes ($effectiveMaxBytes bytes)",
+                              ),
+                              scope,
+                            )
+                          } else if (active.timedOut && !active.aborted) {
+                            throw java.net.SocketTimeoutException("The operation timed out.")
+                          }
+                          return@launch
+                        }
+                        out.write(buf, 0, n)
+                      }
+                    }
+                    out.toByteArray()
+                  }
+                if (active.timedOut && !active.aborted) {
+                  throw java.net.SocketTimeoutException("The operation timed out.")
+                }
+                if (!active.aborted) {
+                  resolvePluginOnJsThread(
+                    engine,
+                    ClientPluginResult.http(
+                      callbackId,
+                      responseCode,
+                      responseBytes.toString(Charsets.UTF_8),
+                      responseHeaders,
+                    ),
+                    scope,
+                  )
+                }
+                return@launch
+              }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+              if (active.timedOut && !active.aborted) {
+                resolvePluginOnJsThread(
+                  engine,
+                  pluginError(callbackId, "TimeoutError: The operation timed out."),
+                  scope,
+                )
+              }
+            } catch (e: java.net.SocketTimeoutException) {
+              if (!active.aborted) {
+                resolvePluginOnJsThread(
+                  engine,
+                  pluginError(callbackId, "TimeoutError: ${e.message ?: "Request timed out"}"),
+                  scope,
+                )
+              }
+            } catch (e: Exception) {
+              if (!active.aborted) {
+                val msg =
+                  if (active.timedOut) "TimeoutError: The operation timed out."
+                  else e.message ?: "Network error"
+                resolvePluginOnJsThread(engine, pluginError(callbackId, msg), scope)
+              }
+            } finally {
+              active.completed = true
+              active.watchdog?.cancel()
+              try {
+                active.conn?.disconnect()
+              } catch (_: Exception) {}
+              active.conn = null
+              if (reqId.isNotEmpty()) ActiveFetchRegistry.removeIfSame(stateStore, reqId, active)
+            }
+          }
+        active.job = job
+        // Suspend-only watchdog on `scope`: interrupts blocking socket I/O immediately both on
+        // wall-clock timeout and on external `scope` cancellation (without needing internal APIs).
+        active.watchdog =
+          scope.launch(
+            Dispatchers.Default,
+            start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED,
+          ) {
+            try {
+              kotlinx.coroutines.delay(effectiveTimeout.toLong())
+              active.markTimedOutAndCancel()
+            } catch (_: kotlinx.coroutines.CancellationException) {
+              if (!active.completed && !active.timedOut) {
+                active.cancel()
+              }
+            }
+          }
+        if (!active.aborted && reqId.isNotEmpty()) {
+          ActiveFetchRegistry.register(stateStore, reqId, active)
+        }
+        if (active.aborted || !job.start()) {
+          active.completed = true
+          active.watchdog?.cancel()
+          if (reqId.isNotEmpty()) ActiveFetchRegistry.removeIfSame(stateStore, reqId, active)
+          if (active.timedOut && !active.aborted) {
             resolvePluginOnJsThread(
               engine,
-              ClientPluginResult.http(callbackId, responseCode, responseText),
-              scope,
-            )
-          } catch (e: Exception) {
-            resolvePluginOnJsThread(
-              engine,
-              pluginError(callbackId, e.message ?: "Network error"),
+              pluginError(callbackId, "TimeoutError: The operation timed out."),
               scope,
             )
           }
@@ -990,6 +1246,150 @@ private fun pluginAck(callbackId: String, downgraded: Boolean = false): ClientPl
   )
 
 private const val MAX_PLUGIN_CHAIN_DEPTH = 16
+private const val DEFAULT_FETCH_TIMEOUT_MS = 30_000
+private const val MAX_FETCH_TIMEOUT_MS = 300_000
+private const val MAX_FETCH_REDIRECTS = 10
+private const val MAX_FETCH_RESPONSE_HEADERS = 128
+private const val MAX_FETCH_RESPONSE_HEADER_BYTES = 32 * 1024
+
+private val crossOriginStrippedHeaders =
+  setOf("authorization", "proxy-authorization", "cookie", "x-api-key", "x-goog-api-key")
+
+private val redirectGetStrippedBodyHeaders =
+  setOf("content-type", "content-encoding", "content-language", "content-location")
+
+internal fun sameHttpOrigin(a: URL, b: URL): Boolean {
+  val portA = if (a.port > 0) a.port else a.defaultPort
+  val portB = if (b.port > 0) b.port else b.defaultPort
+  return a.protocol.equals(b.protocol, ignoreCase = true) &&
+    a.host.equals(b.host, ignoreCase = true) &&
+    portA == portB
+}
+
+internal fun isStrictLoopbackHost(host: String): Boolean {
+  val trimmed = host.trim().lowercase()
+  return trimmed == "127.0.0.1" || trimmed == "localhost" || trimmed == "::1" || trimmed == "[::1]"
+}
+
+internal fun scriptFetchDenialReason(
+  rawUrl: String,
+  resolvedUrl: String,
+  initialScheme: String,
+  viewportState: AetherHostState?,
+  stateStore: StateStore,
+  isTrusted: Boolean,
+  isGuest: Boolean,
+): String? {
+  val parsed =
+    try {
+      URL(resolvedUrl)
+    } catch (_: Exception) {
+      return "SecurityError: Only http(s) URLs may be fetched"
+    }
+  val scheme = parsed.protocol.lowercase()
+  if (scheme != "http" && scheme != "https") {
+    return "SecurityError: Only http(s) URLs may be fetched"
+  }
+  if (initialScheme == "https" && scheme != "https") {
+    return "SecurityError: Redirect from https to http is not allowed"
+  }
+  if (scheme != "https") {
+    val allowLoopback =
+      isTrusted &&
+        !isGuest &&
+        viewportState?.sessionOrigin == null &&
+        (viewportState?.allowLoopbackHttp == true || RouteResolver.appPolicy.allowLoopbackHttp) &&
+        isStrictLoopbackHost(parsed.host.orEmpty())
+    if (!RuntimeEnv.debuggable && !allowLoopback) {
+      return "SecurityError: $INSECURE_URL_MESSAGE"
+    }
+  }
+  if (!McpAppGuestRegistry.isOutboundRpcAllowed(rawUrl, resolvedUrl, viewportState, stateStore)) {
+    return if (isGuest) {
+      "SecurityError: Network request to '$resolvedUrl' is blocked by MCP App connectDomains"
+    } else {
+      "SecurityError: Network request to '$resolvedUrl' is blocked by RPC allowlist"
+    }
+  }
+  return null
+}
+
+internal class ActiveFetch {
+  @Volatile var aborted: Boolean = false
+  @Volatile var timedOut: Boolean = false
+  @Volatile var completed: Boolean = false
+  @Volatile var job: kotlinx.coroutines.Job? = null
+  @Volatile var watchdog: kotlinx.coroutines.Job? = null
+  @Volatile var conn: java.net.HttpURLConnection? = null
+
+  private fun disconnectAndCancel() {
+    try {
+      conn?.disconnect()
+    } catch (_: Exception) {}
+    job?.cancel()
+  }
+
+  fun cancel() {
+    aborted = true
+    watchdog?.cancel()
+    disconnectAndCancel()
+  }
+
+  fun markTimedOutAndCancel() {
+    if (aborted || completed) return
+    timedOut = true
+    disconnectAndCancel()
+  }
+}
+
+/** Tracks in-flight script `http.fetch` requests keyed by owning [StateStore]. */
+internal object ActiveFetchRegistry {
+  private val lock = Any()
+  private val byStore =
+    java.util.IdentityHashMap<StateStore, MutableMap<String, ActiveFetch>>()
+
+  fun register(store: StateStore, requestId: String, fetch: ActiveFetch) {
+    val previous =
+      synchronized(lock) {
+        val map = byStore.getOrPut(store) { LinkedHashMap() }
+        map.put(requestId, fetch)
+      }
+    previous?.cancel()
+  }
+
+  fun removeIfSame(store: StateStore, requestId: String, fetch: ActiveFetch) {
+    synchronized(lock) {
+      val map = byStore[store] ?: return
+      if (map[requestId] === fetch) {
+        map.remove(requestId)
+        if (map.isEmpty()) byStore.remove(store)
+      }
+    }
+  }
+
+  fun cancel(store: StateStore, requestId: String): Boolean {
+    val removed =
+      synchronized(lock) {
+        val map = byStore[store] ?: return false
+        val fetch = map.remove(requestId)
+        if (map.isEmpty()) byStore.remove(store)
+        fetch
+      }
+    removed?.cancel()
+    return removed != null
+  }
+
+  fun cancelAll(store: StateStore) {
+    val all =
+      synchronized(lock) {
+        val map = byStore.remove(store) ?: return
+        ArrayList(map.values)
+      }
+    for (fetch in all) fetch.cancel()
+  }
+
+  fun activeCount(store: StateStore): Int = synchronized(lock) { byStore[store]?.size ?: 0 }
+}
 
 internal fun applyHostStateDeltaSafely(
   stateStore: StateStore,

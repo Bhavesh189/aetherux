@@ -160,6 +160,42 @@ Aether は宣言的 UI のリアクティビティを任意のコード実行か
     向けビルドは `"*"` ワイルドカードを拒否し、ビルド済みバンドルへの
     フォールバックも一切行いません（`AE6001`–`AE6005`）。
 
+### スクリプト `fetch` の強化とループバック HTTP（`sandbox.allow_loopback_http`）
+
+スクリプト層の `fetch(url, options)` は `signal`（`AbortController` /
+`AbortSignal`、`AbortSignal.abort()`、および `AbortSignal.timeout(ms)`）、
+`timeoutMs`（上限 `300000` ms）、`maxBytes`（テキスト本文の上限 `262144` バイト、
+超過時は切り捨てずエラーで拒否）、および `cache`（`"default"`、`"no-store"`、
+`"no-cache"`）をサポートします。レスポンスの `headers` は大文字・小文字を区別しない
+`.get(name)` と `.has(name)` を提供し、`set-cookie` と `set-cookie2` を除外します。
+実行中のリクエストは、所有する画面またはサンドボックスの破棄時に自動的にキャンセルされます。
+
+ネイティブ クライアントでは、リリース ビルドのスクリプト `fetch` は `https://` を
+必須とします（MCP App ゲスト以外の信頼済みルートは `allowed_rpc` に記載せずに外部
+`https://` ホストへ接続でき、信頼されていないルートは `allowed_rpc` が必要です。
+MCP App ゲストは `connectDomains` に従います）。リリース ビルドでローカルの
+コンパニオン デーモンへ接続するには、`aether_app_config.json` に
+`"sandbox": { "allow_loopback_http": true }` を設定します（デフォルト `false`）。
+これにより、MCP App ゲストや外部セッション以外の信頼済みルートに限り、解析済みの
+ループバック ホスト（`127.0.0.1`、`localhost`、`::1`）への平文 `http://` が許可されます。
+プライベート LAN / リンクローカル アドレスや `https://` から `http://` への
+リダイレクト ダウングレードは引き続き禁止されます。
+
+レスポンス ヘッダー ブロックは `128` ヘッダーかつ合計 `32768` UTF-8 バイト
+までに制限されます（超過時はエラーで拒否）。リダイレクトは一度 HTTPS に入ると
+維持され（`http://` → `https://` → `http://` へのダウングレードはブロック）、
+`301`/`302`/`303` で `GET` へ切り替わる際にボディ ヘッダーを除去し、クロス
+オリジン リダイレクト時に機密ヘッダー（`authorization`、`proxy-authorization`、
+`cookie`、`x-api-key`、`x-goog-api-key`）を除去します。プラットフォーム別の注意点:
+信頼済み Web ルートはブラウザ標準の `window.fetch` を直接呼び出すため、クロス
+プラットフォームで同じ動作を得るには標準の `AbortController` /
+`AbortSignal.timeout` と手動のサイズ検証を使用してください（独自の `timeoutMs` と
+`maxBytes` はネイティブ Boa ランタイムおよび信頼されていない Web サンドボックスで
+適用されます）。Flutter では、`allowLoopbackHttp` は現在 `ActionDispatcher` 上で
+プログラムから設定します（`bundle.bin` から C FFI 経由では未連携）。また、
+Flutter では `TimerSet` が未実装のため `AbortSignal.timeout(ms)` はまだサポートされて
+いません。
+
 ## オフラインコールドスタートとライブストリーミング
 
 1.  **オフラインコールドスタート**: ネイティブアプリはアプリアセット

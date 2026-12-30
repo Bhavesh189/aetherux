@@ -425,4 +425,265 @@ describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
       Aether.share = origShare;
     }
   });
+
+  it('hardens sandbox FETCH with stripped headers, maxBytes, timeoutMs, and FETCH_ABORT', async () => {
+    const {Aether} = page;
+    const own = frameWindow();
+    const sent = await loadRoute(own, false);
+    Aether.sandbox.allowedRpc = ['https://api.example.com/*'];
+    const origFetch = (page.window as any).fetch;
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const seenInit: Array<RequestInit | undefined> = [];
+    try {
+      (page.window as any).fetch = (url: string, init?: RequestInit) => {
+        seenInit.push(init);
+        seenSignals.push(init?.signal ?? undefined);
+        if (url.endsWith('/ok')) {
+          return Promise.resolve({
+            status: 200,
+            headers: new Headers({
+              'Content-Type': 'application/json',
+              'Set-Cookie': 'sid=secret',
+              'Set-Cookie2': 'sid2=secret',
+            }),
+            text: () => Promise.resolve('{"ok":true}'),
+          });
+        }
+        if (url.endsWith('/big')) {
+          return Promise.resolve({
+            status: 200,
+            headers: new Headers({'Content-Length': '100'}),
+            text: () => Promise.resolve('x'.repeat(100)),
+          });
+        }
+        if (url.endsWith('/slow')) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new Error('aborted'));
+            });
+          });
+        }
+        if (url.endsWith('/many-hdrs')) {
+          const h = new Headers();
+          for (let i = 0; i < 129; i++) h.set(`x-h-${i}`, '1');
+          return Promise.resolve({status: 200, headers: h, text: () => Promise.resolve('ok')});
+        }
+        if (url.endsWith('/big-hdrs')) {
+          return Promise.resolve({
+            status: 200,
+            headers: new Headers({'x-big': 'a'.repeat(32 * 1024)}),
+            text: () => Promise.resolve('ok'),
+          });
+        }
+        if (url.endsWith('/sync-throw')) {
+          throw new Error('boom-sync');
+        }
+        return Promise.reject(new Error('unexpected ' + url));
+      };
+
+      const replyFor = (rpcId: string) =>
+        sent.calls
+          .allArgs()
+          .map((a) => a[0])
+          .find((m) => m?.type === AE.IPC_FETCH_RESPONSE && m?.rpcId === rpcId);
+
+      // Strips forbidden request headers & Set-Cookie response headers, forwards cache.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f1',
+          payload: {
+            url: 'https://api.example.com/ok',
+            options: {
+              cache: 'no-store',
+              headers: {
+                Accept: 'application/json',
+                Cookie: 'evil=1',
+                'X-Aether-Rollback-Id': 'rb',
+              },
+            },
+          },
+        },
+        own,
+      );
+      // Rejects oversized Content-Length.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f2',
+          payload: {
+            url: 'https://api.example.com/big',
+            options: {maxBytes: 16},
+          },
+        },
+        own,
+      );
+      // Rejects unsupported cache mode.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f3',
+          payload: {
+            url: 'https://api.example.com/ok',
+            options: {cache: 'force-cache'},
+          },
+        },
+        own,
+      );
+      // FETCH_ABORT aborts the in-flight AbortController without posting a reply.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f4',
+          payload: {url: 'https://api.example.com/slow', options: {}},
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH_ABORT',
+          rpcId: 'f4',
+          payload: {},
+        },
+        own,
+      );
+      // timeoutMs aborts and responds with TimeoutError.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f5',
+          payload: {url: 'https://api.example.com/slow', options: {timeoutMs: 25}},
+        },
+        own,
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      await page.settle();
+
+      const r1 = replyFor('f1');
+      expect(r1?.success).toBe(true);
+      expect(r1?.headers).toEqual({'content-type': 'application/json'});
+      expect(seenInit[0]?.cache).toBe('no-store');
+      expect((seenInit[0]?.headers as Record<string, string>)?.Cookie).toBeUndefined();
+      expect(
+        (seenInit[0]?.headers as Record<string, string>)?.['X-Aether-Rollback-Id'],
+      ).toBeUndefined();
+
+      const r2 = replyFor('f2');
+      expect(r2?.success).toBe(false);
+      expect(r2?.error).toContain('maxBytes');
+
+      const r3 = replyFor('f3');
+      expect(r3?.success).toBe(false);
+      expect(r3?.error).toContain('cache');
+
+      expect(seenSignals[2]?.aborted).toBe(true);
+      expect(replyFor('f4')).toBeUndefined();
+
+      const r5 = replyFor('f5');
+      expect(r5?.success).toBe(false);
+      expect(r5?.error).toContain('TimeoutError');
+
+      // Malformed headers: [null], cyclic body, BigInt body, and sync window.fetch throw
+      // all reject cleanly without throwing out of the message handler or leaking timers.
+      const cyclic: Record<string, unknown> = {};
+      cyclic.self = cyclic;
+      const beforeFetchCalls = seenInit.length;
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f6',
+          payload: {
+            url: 'https://api.example.com/ok',
+            options: {headers: [null as unknown as [string, string]], timeoutMs: 60_000},
+          },
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f7',
+          payload: {
+            url: 'https://api.example.com/ok',
+            options: {body: cyclic, timeoutMs: 60_000},
+          },
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f8',
+          payload: {
+            url: 'https://api.example.com/ok',
+            options: {body: {n: BigInt(1)}, timeoutMs: 60_000},
+          },
+        },
+        own,
+      );
+      expect(seenInit.length).toBe(beforeFetchCalls);
+      expect(replyFor('f6')?.success).toBe(false);
+      expect(replyFor('f7')?.success).toBe(false);
+      expect(replyFor('f8')?.success).toBe(false);
+
+      // Sub-integer maxBytes clamps to 1 (not 0), oversized header count/bytes reject, sync throw caught.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f9',
+          payload: {url: 'https://api.example.com/ok', options: {maxBytes: 0.5}},
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f10',
+          payload: {url: 'https://api.example.com/many-hdrs', options: {}},
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f11',
+          payload: {url: 'https://api.example.com/big-hdrs', options: {}},
+        },
+        own,
+      );
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'FETCH',
+          rpcId: 'f12',
+          payload: {url: 'https://api.example.com/sync-throw', options: {timeoutMs: 60_000}},
+        },
+        own,
+      );
+      await page.settle();
+      expect(replyFor('f9')?.success).toBe(false);
+      expect(replyFor('f9')?.error).toContain('maxBytes');
+      expect(replyFor('f10')?.success).toBe(false);
+      expect(replyFor('f10')?.error).toContain('Response headers exceed');
+      expect(replyFor('f11')?.success).toBe(false);
+      expect(replyFor('f11')?.error).toContain('Response headers exceed');
+      expect(replyFor('f12')?.success).toBe(false);
+      expect(replyFor('f12')?.error).toContain('boom-sync');
+    } finally {
+      (page.window as any).fetch = origFetch;
+    }
+  });
 });

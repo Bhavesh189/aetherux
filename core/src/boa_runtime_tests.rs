@@ -2970,4 +2970,268 @@ export default function TableBench() {
                 .starts_with("SecurityError:")
         );
     }
+
+    #[test]
+    fn fetch_supports_abort_controller_options_headers_and_max_bytes() {
+        use crate::layout_proto::{HttpFetchResponse, PluginResult};
+
+        let _worker = script_worker_guard();
+        BoaRuntime::reset_context();
+
+        let store = Arc::new(StateStore::new());
+        store.set_route_trusted(true);
+
+        // 1. Pre-aborted signal rejects immediately with AbortError without queuing a plugin call.
+        let (_, calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            fetch('https://example.com/a', { signal: AbortSignal.abort() }).catch(function(e) {
+                Aether.write('pre_abort', e.name);
+            });
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert!(calls.is_empty(), "pre-aborted fetch must not queue");
+        assert_eq!(store.get_state("pre_abort".to_string()).as_deref(), Some("AbortError"));
+
+        // 2. Options (timeoutMs clamped, maxBytes clamped, cache, requestId) and in-flight abort queue http.abort.
+        let (_, calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            const ac = new AbortController();
+            fetch('https://example.com/b', {
+                method: 'POST',
+                body: 'hi',
+                timeoutMs: 999999,
+                maxBytes: 9999999,
+                cache: 'no-store',
+                signal: ac.signal
+            }).catch(function(e) {
+                Aether.write('mid_abort', e.name);
+            });
+            ac.abort();
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(calls.len(), 2);
+        let hf = calls[0].http_fetch();
+        assert_eq!(hf.timeout_ms(), SECURITY_SCRIPT_MAX_FETCH_TIMEOUT_MS);
+        assert_eq!(hf.max_bytes(), SECURITY_SCRIPT_MAX_VALUE_BYTES as u32);
+        assert_eq!(hf.cache_mode().to_str().unwrap(), "no-store");
+        let req_id = hf.request_id().to_str().unwrap().to_string();
+        assert_eq!(req_id, calls[0].callback_id().to_str().unwrap());
+        assert_eq!(plugin_call_capability(&calls[1]), ("http", "abort"));
+        assert_eq!(calls[1].http_abort().request_id().to_str().unwrap(), req_id);
+        assert_eq!(store.get_state("mid_abort".to_string()).as_deref(), Some("AbortError"));
+
+        // 3. Invalid cache mode rejects without queuing.
+        let (_, calls) = BoaRuntime::execute_sandboxed_collect(
+            "fetch('https://example.com/c', { cache: 'bogus' }).catch(function(e) { Aether.write('bad_cache', e.message); });",
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert!(calls.is_empty());
+        assert!(store.get_state("bad_cache".to_string()).unwrap_or_default().contains("cache"));
+
+        // 4. Response headers are case-insensitive and strip set-cookie; oversized body rejects.
+        let (_, calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            fetch('https://example.com/d').then(function(r) {
+                Aether.write('hdr_ct', String(r.headers.get('Content-Type')));
+                Aether.write('hdr_has_etag', String(r.headers.has('ETag')));
+                Aether.write('hdr_cookie', String(r.headers.get('set-cookie')));
+                Aether.write('hdr_cookie2', String(r.headers.get('set-cookie2')));
+            });
+            fetch('https://example.com/big').catch(function(e) {
+                Aether.write('big_err', e.message);
+            });
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(calls.len(), 2);
+        let mut r1 = PluginResult::new();
+        r1.set_callback_id(calls[0].callback_id().to_str().unwrap());
+        let mut h1 = HttpFetchResponse::new();
+        h1.set_status(200);
+        h1.set_body("ok");
+        h1.headers_mut().insert("Content-Type", "application/json");
+        h1.headers_mut().insert("etag", "\"123\"");
+        h1.headers_mut().insert("Set-Cookie", "sid=secret");
+        h1.headers_mut().insert("set-cookie2", "sid2=secret");
+        r1.set_http(h1);
+        BoaRuntime::resolve_callback(r1, store.clone(), None).expect("resolves");
+        assert_eq!(store.get_state("hdr_ct".to_string()).as_deref(), Some("application/json"));
+        assert_eq!(store.get_state("hdr_has_etag".to_string()).as_deref(), Some("true"));
+        assert_eq!(store.get_state("hdr_cookie".to_string()).as_deref(), Some("null"));
+        assert_eq!(store.get_state("hdr_cookie2".to_string()).as_deref(), Some("null"));
+
+        let mut r2 = PluginResult::new();
+        r2.set_callback_id(calls[1].callback_id().to_str().unwrap());
+        let mut h2 = HttpFetchResponse::new();
+        h2.set_status(200);
+        h2.set_body("a".repeat(SECURITY_SCRIPT_MAX_VALUE_BYTES + 1));
+        r2.set_http(h2);
+        BoaRuntime::resolve_callback(r2, store.clone(), None).expect("resolves");
+        assert!(store.get_state("big_err".to_string()).unwrap_or_default().contains("maxBytes"));
+
+        // 5. AbortSignal.timeout queues a timer and aborts with TimeoutError when it fires.
+        let (_, calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            const sig = AbortSignal.timeout(50);
+            globalThis.__tSig = sig;
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(plugin_call_capability(&calls[0]), ("timer", "setTimeout"));
+        let mut rt = PluginResult::new();
+        rt.set_callback_id(calls[0].callback_id().to_str().unwrap());
+        rt.set_timer_fired(crate::layout_proto::TimerFired::new());
+        BoaRuntime::resolve_callback(rt, store.clone(), None).expect("resolves");
+        let (out, _) = BoaRuntime::execute_sandboxed_collect(
+            "globalThis.__tSig.aborted + ':' + globalThis.__tSig.reason.name",
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(out, "true:TimeoutError");
+
+        // 6. Untrusted route with empty allowed_rpc is still allowed to enqueue http.abort.
+        let untrusted = Arc::new(StateStore::new());
+        untrusted.set_route_trusted(false);
+        let (_, u_calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            globalThis._aether_plugin_queue.push({
+                plugin: 'http', method: 'abort', callbackId: '', params: { requestId: 'fetch_x' }
+            });
+            "#,
+            untrusted,
+            None,
+            "/untrusted/fetch".to_string(),
+            false,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(u_calls.len(), 1);
+        assert_eq!(plugin_call_capability(&u_calls[0]), ("http", "abort"));
+
+        // 7. Sub-integer timeoutMs/maxBytes clamp up to 1, AbortSignal.timeout rejects
+        //    Infinity/NaN/-1, and sse_-prefixed fetch callbackId is rejected.
+        let (_, sub_calls) = BoaRuntime::execute_sandboxed_collect(
+            r#"
+            const errs = [];
+            for (const bad of [Infinity, -Infinity, NaN, -1]) {
+                try { AbortSignal.timeout(bad); errs.push('no'); }
+                catch (e) { errs.push(e.name); }
+            }
+            Aether.write('sub_errs', errs.join(','));
+            fetch('https://example.com/sub', { timeoutMs: 0.5, maxBytes: 0.25 });
+            globalThis._aether_callbacks['sse_spoof'] = (ok, r) => {
+                Aether.write('sse_spoof_res', ok + ':' + (r && r.error));
+            };
+            globalThis._aether_plugin_queue.push({
+                plugin: 'http', method: 'fetch', callbackId: 'sse_spoof',
+                params: { url: 'https://example.com/x' }
+            });
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        assert_eq!(
+            store.get_state("sub_errs".to_string()).as_deref(),
+            Some("TypeError,TypeError,TypeError,TypeError")
+        );
+        assert_eq!(sub_calls.len(), 1);
+        assert_eq!(sub_calls[0].http_fetch().timeout_ms(), 1);
+        assert_eq!(sub_calls[0].http_fetch().max_bytes(), 1);
+        assert!(
+            store.get_state("sse_spoof_res".to_string()).unwrap_or_default().contains("SecurityError")
+        );
+
+        // 8. Custom (non-fetch_) callbackId cannot bypass 256 KiB body cap, and oversized
+        //    response header count/bytes are rejected in boa_worker.
+        BoaRuntime::execute_sandboxed_collect(
+            r#"
+            globalThis._aether_callbacks['custom_1'] = (ok, r) => {
+                Aether.write('custom_big', ok + ':' + (r && r.error));
+            };
+            globalThis._aether_callbacks['fetch_hdr_cnt'] = (ok, r) => {
+                Aether.write('hdr_cnt', ok + ':' + (r && r.error));
+            };
+            globalThis._aether_callbacks['fetch_hdr_bytes'] = (ok, r) => {
+                Aether.write('hdr_bytes', ok + ':' + (r && r.error));
+            };
+            "#,
+            store.clone(),
+            None,
+            "fetch-test".to_string(),
+            true,
+            &[],
+        )
+        .expect("executes");
+        let mut r_custom = PluginResult::new();
+        r_custom.set_callback_id("custom_1");
+        let mut h_custom = crate::layout_proto::HttpFetchResponse::new();
+        h_custom.set_status(200);
+        h_custom.set_body("x".repeat(crate::constants::SECURITY_SCRIPT_MAX_VALUE_BYTES + 1));
+        r_custom.set_http(h_custom);
+        BoaRuntime::resolve_callback(r_custom, store.clone(), None).expect("resolves");
+        assert!(store.get_state("custom_big".to_string()).unwrap_or_default().contains("maxBytes"));
+
+        let mut r_hcnt = PluginResult::new();
+        r_hcnt.set_callback_id("fetch_hdr_cnt");
+        let mut h_cnt = crate::layout_proto::HttpFetchResponse::new();
+        h_cnt.set_status(200);
+        for i in 0..=crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADERS {
+            let key = format!("x-h-{i}");
+            h_cnt.headers_mut().insert(key.as_str(), "1");
+        }
+        r_hcnt.set_http(h_cnt);
+        BoaRuntime::resolve_callback(r_hcnt, store.clone(), None).expect("resolves");
+        assert!(
+            store.get_state("hdr_cnt".to_string()).unwrap_or_default().contains("Response headers exceed")
+        );
+
+        let mut r_hbytes = PluginResult::new();
+        r_hbytes.set_callback_id("fetch_hdr_bytes");
+        let mut h_bytes = crate::layout_proto::HttpFetchResponse::new();
+        h_bytes.set_status(200);
+        h_bytes
+            .headers_mut()
+            .insert("x-big", "b".repeat(crate::constants::SECURITY_MAX_FETCH_RESPONSE_HEADER_BYTES));
+        r_hbytes.set_http(h_bytes);
+        BoaRuntime::resolve_callback(r_hbytes, store.clone(), None).expect("resolves");
+        assert!(
+            store.get_state("hdr_bytes".to_string()).unwrap_or_default().contains("Response headers exceed")
+        );
+    }
 }
