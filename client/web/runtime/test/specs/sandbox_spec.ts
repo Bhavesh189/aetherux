@@ -405,6 +405,20 @@ describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
       expect(calls.length).toBe(1);
       expect(Array.isArray(calls[0].untrustedRpc)).toBe(true);
 
+      // A sandbox SHARE RPC carrying blobId must be dropped.
+      post(
+        {
+          type: AE.IPC_HOST_RPC,
+          actionType: 'SHARE',
+          payload: {
+            title: 'Blob Attempt',
+            blobId: 'blob_11111111-2222-4333-8444-555555555555',
+          },
+        },
+        own,
+      );
+      expect(calls.length).toBe(1);
+
       // Once the host moves to a trusted route, a lingering sandbox iframe's
       // SHARE RPC must be dropped rather than escalating into trusted share.
       calls.length = 0;
@@ -732,6 +746,25 @@ describeDom('sandbox frame messages (aetherux/debug, untrusted)', () => {
         expect(seenInit.length).toBe(beforeSecCalls + 1);
       } finally {
         delete (Object.prototype as any).secretHeaders;
+      }
+
+      const beforeBlobCalls = seenInit.length;
+      const blobCases: Array<[string, any]> = [
+        ['f_blob_rt', {url: 'https://api.example.com/ok', options: {responseType: 'blob'}}],
+        ['f_blob_rt_top', {url: 'https://api.example.com/ok', responseType: 'blob'}],
+        ['f_blob_id', {url: 'https://api.example.com/ok', options: {method: 'POST', bodyBlobId: 'blob_11111111-2222-4333-8444-555555555555'}}],
+        ['f_blob_id_top', {url: 'https://api.example.com/ok', bodyBlobId: 'blob_11111111-2222-4333-8444-555555555555'}],
+        ['f_blob_mp', {url: 'https://api.example.com/ok', options: {method: 'POST', bodyMultipart: [{name: 'a', value: '1'}]}}],
+        ['f_blob_sub', {url: 'https://api.example.com/ok', options: {method: 'POST', body: 'X', bodyBlobSubstitutions: {X: {blobId: 'blob_11111111-2222-4333-8444-555555555555', encoding: 'utf8'}}}}],
+      ];
+      for (const [id, payload] of blobCases) {
+        post({type: AE.IPC_HOST_RPC, actionType: 'FETCH', rpcId: id, payload}, own);
+      }
+      await page.settle();
+      expect(seenInit.length).toBe(beforeBlobCalls);
+      for (const [id] of blobCases) {
+        expect(replyFor(id)?.success).toBe(false);
+        expect(replyFor(id)?.error).toContain('SecurityError');
       }
     } finally {
       (page.window as any).fetch = origFetch;

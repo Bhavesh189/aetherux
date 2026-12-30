@@ -16,6 +16,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:aether_flutter_devtools/aether_flutter_devtools.dart';
 import 'package:aether_flutter/aether_flutter.dart';
@@ -2164,6 +2165,379 @@ void main() {
     );
     await waitKey(ctrl.stateStore, 'h2');
     expect(ctrl.stateStore.getString('h2'), 'false');
+  });
+
+  test('Aether.blobs lifecycle, fetch, file picker, share, and security', () async {
+    final previousHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() {
+      HttpOverrides.global = previousHttpOverrides;
+    });
+
+    final bigPayload = Uint8List.fromList(
+      List<int>.generate(600 * 1024, (i) => i & 0xff),
+    );
+    final seenBodies = <String, Uint8List>{};
+    final seenMethods = <String, String>{};
+    final seenContentTypes = <String, String>{};
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() async => server.close(force: true));
+    unawaited(
+      server.forEach((HttpRequest req) async {
+        final bb = BytesBuilder(copy: false);
+        await for (final chunk in req) {
+          bb.add(chunk);
+        }
+        seenBodies[req.uri.path] = bb.takeBytes();
+        seenMethods[req.uri.path] = req.method;
+        seenContentTypes[req.uri.path] =
+            req.headers.contentType?.toString() ?? '';
+        if (req.uri.path == '/download') {
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType('image', 'png');
+          req.response.add(bigPayload);
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/r302') {
+          req.response.statusCode = 302;
+          req.response.headers.set(
+            'location',
+            'http://127.0.0.1:${server.port}/after302',
+          );
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/r307') {
+          req.response.statusCode = 307;
+          req.response.headers.set(
+            'location',
+            'http://localhost:${server.port}/after307',
+          );
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/r301put') {
+          req.response.statusCode = 301;
+          req.response.headers.set(
+            'location',
+            'http://127.0.0.1:${server.port}/after301put',
+          );
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/combo') {
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType(
+            'application',
+            'octet-stream',
+          );
+          req.response.write(req.headers.value('authorization') ?? '');
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        req.response.write('ok');
+        await req.response.close();
+      }),
+    );
+
+    Future<void> waitKey(StateStore s, String key) async {
+      for (var i = 0; i < 400; i++) {
+        if (s.getString(key) != null) return;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(s.getString(key), isNotNull, reason: 'timed out waiting for $key');
+    }
+
+    ClientAction runScript(String payload) => ClientAction(
+      trigger: 'onTap',
+      scriptPayload: payload,
+      commands: const <ClientCommand>[],
+      debounceMs: 0,
+      throttleMs: 0,
+      rowScope: Uint8List(0),
+      once: false,
+      intersectionRatio: 0.0,
+      intersectionDirection: 0,
+      dwellMs: 0,
+      visibilityGroup: '',
+    );
+
+    final ctrl = RuntimeController(isTrustedRoute: true);
+    ctrl.actionDispatcher.allowLoopbackHttp = true;
+    final other = RuntimeController(isTrustedRoute: true);
+    addTearDown(other.dispose);
+
+    // 1. Register, stat, read, temp-file spill (> 512 KiB), cross-store/owner isolation, budget.
+    final reg = AetherBlobRegistry.instance;
+    final hSmall = await reg.register(
+      ctrl.stateStore,
+      Uint8List.fromList(utf8.encode('hello-flutter')),
+      mimeType: 'text/plain',
+      name: '../note.txt',
+    );
+    expect(hSmall.name, 'note.txt');
+    expect(reg.stat(other.stateStore, hSmall.blobId), isNull);
+    expect(
+      reg.stat(
+        ctrl.stateStore,
+        hSmall.blobId,
+        owner: const BlobOwner(sessionOrigin: 'other'),
+      ),
+      isNull,
+    );
+    expect(reg.release(other.stateStore, hSmall.blobId), isFalse);
+
+    final hBig = await reg.register(
+      ctrl.stateStore,
+      bigPayload,
+      mimeType: 'image/png',
+    );
+    final bigFile = reg.backingFile(ctrl.stateStore, hBig.blobId);
+    expect(bigFile, isNotNull);
+    expect(bigFile!.existsSync(), isTrue);
+    expect(await reg.read(ctrl.stateStore, hBig.blobId), bigPayload);
+    expect(reg.release(ctrl.stateStore, hBig.blobId), isTrue);
+    expect(bigFile.existsSync(), isFalse);
+
+    // Budget rejection cleans up temp file.
+    final capped = RuntimeController(isTrustedRoute: true);
+    addTearDown(capped.dispose);
+    reg.setMaxStoreBytes(capped.stateStore, 600 * 1024);
+    await expectLater(
+      reg.register(capped.stateStore, Uint8List(700 * 1024)),
+      throwsA(isA<BlobBudgetExceededException>()),
+    );
+
+    // 2. fetch responseType:'blob' > 256 KiB, bodyBlobId, bodyMultipart, single-pass substitutions,
+    //    302 body drop, cross-origin 307 SecurityError.
+    final b0 = await reg.register(
+      ctrl.stateStore,
+      Uint8List.fromList(utf8.encode('__B1__')),
+      mimeType: 'text/plain',
+    );
+    final b1 = await reg.register(
+      ctrl.stateStore,
+      Uint8List.fromList(utf8.encode('NOPE')),
+      mimeType: 'text/plain',
+    );
+    final base = 'http://127.0.0.1:${server.port}';
+    await ctrl.actionDispatcher.dispatchAction(
+      runScript('''
+        Promise.all([
+          fetch('$base/download', { responseType: 'blob' }).then(r => {
+            Aether.write('dl_id', r.blob.blobId);
+            Aether.write('dl_len', String(r.blob.byteLength));
+          }),
+          fetch('$base/raw', { method: 'PUT', bodyBlobId: '${hSmall.blobId}' }),
+          fetch('$base/mp', { method: 'POST', bodyMultipart: [
+            { name: 'k', value: 'v' },
+            { name: 'f', blobId: '${hSmall.blobId}', filename: 'hi.txt' }
+          ]}),
+          fetch('$base/sub', { method: 'POST', body: 'A=__B0__&B=__B1__', bodyBlobSubstitutions: {
+            '__B0__': { blobId: '${b0.blobId}', encoding: 'utf8' },
+            '__B1__': { blobId: '${b1.blobId}', encoding: 'base64' }
+          }}),
+          fetch('$base/r302', { method: 'POST', bodyBlobId: '${hSmall.blobId}' }),
+          fetch('$base/r307', { method: 'POST', bodyBlobId: '${hSmall.blobId}' }).catch(e => {
+            Aether.write('r307_err', String(e.message || e));
+          })
+        ]).then(() => Aether.write('done_fetch', '1'));
+      '''),
+    );
+    await waitKey(ctrl.stateStore, 'done_fetch');
+    final dlId = ctrl.stateStore.getString('dl_id')!;
+    expect(ctrl.stateStore.getString('dl_len'), '${bigPayload.length}');
+    expect(await reg.read(ctrl.stateStore, dlId), bigPayload);
+    expect(utf8.decode(seenBodies['/raw']!), 'hello-flutter');
+    expect(
+      seenContentTypes['/mp'],
+      startsWith('multipart/form-data; boundary='),
+    );
+    expect(utf8.decode(seenBodies['/mp']!), contains('hello-flutter'));
+    expect(utf8.decode(seenBodies['/sub']!), 'A=__B1__&B=Tk9QRQ==');
+    expect(seenMethods['/after302'], 'GET');
+    expect(seenBodies['/after302'], isEmpty);
+    expect(ctrl.stateStore.getString('r307_err'), contains('SecurityError'));
+    expect(seenBodies.containsKey('/after307'), isFalse);
+
+    // 3. showFilePicker({ returnHandles: true }) & share({ blobId }).
+    final tmpDir = Directory.systemTemp.createTempSync('aether_blob_fp_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+    final pickedFile = File('${tmpDir.path}/sample.png')
+      ..writeAsBytesSync(const <int>[1, 2, 3, 4]);
+    ctrl.actionDispatcher.filePickerAdapter =
+        ({required mimeTypes, required allowMultiple}) async => <PickedFile>[
+          PickedFile(uri: pickedFile.uri.toString(), name: 'sample.png'),
+        ];
+    final sharedNames = <String>[];
+    ctrl.actionDispatcher.shareFilesHandler =
+        ({
+          required title,
+          required text,
+          required url,
+          required dialogTitle,
+          required files,
+        }) async {
+          for (final f in files) {
+            sharedNames.add('${f.filename}:${f.data.length}');
+          }
+        };
+    await ctrl.actionDispatcher.dispatchAction(
+      runScript('''
+        Aether.device.showFilePicker({ returnHandles: true }).then(list => {
+          Aether.write('fp_id', list[0].blobId);
+          Aether.write('fp_mime', list[0].mimeType);
+          Aether.share({ blobId: list[0].blobId });
+        });
+      '''),
+    );
+    await waitKey(ctrl.stateStore, 'fp_id');
+    expect(ctrl.stateStore.getString('fp_mime'), 'image/png');
+    expect(sharedNames, contains('sample.png:4'));
+
+    // 4. Untrusted & MCP guest rejected.
+    final untrusted = RuntimeController(isTrustedRoute: false);
+    addTearDown(untrusted.dispose);
+    await untrusted.actionDispatcher.dispatchPluginCallForTesting(
+      ClientPluginCall(callbackId: '', requestTag: 32, blobId: hSmall.blobId),
+      isTrusted: false,
+    );
+    final guest = ctrl.createMcpAppGuestController(
+      trusted: true,
+      guestNamespace: 'mcp_app:blob:1',
+    );
+    addTearDown(guest.dispose);
+    await guest.actionDispatcher.dispatchAction(
+      runScript(
+        "Aether.blobs.stat('${hSmall.blobId}').catch(e => Aether.write('g_err', e.name));",
+      ),
+    );
+    await waitKey(guest.stateStore, 'g_err');
+    expect(guest.stateStore.getString('g_err'), 'SecurityError');
+
+    // 5. 512 count cap, >= 1 MiB + > 128 MiB expansion cap, longest-key-first,
+    //    301 PUT body drop, blobs + secretHeaders combo, and positive 1x1 PNG decode.
+    final countCtrl = RuntimeController(isTrustedRoute: true);
+    addTearDown(countCtrl.dispose);
+    for (var i = 0; i < AetherBlobRegistry.maxBlobCount; i++) {
+      await reg.register(
+        countCtrl.stateStore,
+        Uint8List.fromList(const <int>[1]),
+      );
+    }
+    await expectLater(
+      reg.register(countCtrl.stateStore, Uint8List.fromList(const <int>[1])),
+      throwsA(isA<BlobBudgetExceededException>()),
+    );
+
+    final bShort = await reg.register(
+      ctrl.stateStore,
+      Uint8List.fromList(utf8.encode('S')),
+    );
+    final bLong = await reg.register(
+      ctrl.stateStore,
+      Uint8List.fromList(utf8.encode('L')),
+    );
+    final lkf = reg.prepareSubstitutions(
+      ctrl.stateStore,
+      '__B__LONG__/__B__',
+      <ClientBlobSubstitution>[
+        ClientBlobSubstitution(
+          placeholder: '__B__',
+          blobId: bShort.blobId,
+          encoding: 'utf8',
+        ),
+        ClientBlobSubstitution(
+          placeholder: '__B__LONG__',
+          blobId: bLong.blobId,
+          encoding: 'utf8',
+        ),
+      ],
+      owner: const BlobOwner(),
+    );
+    final lkfBytes = <int>[];
+    await for (final c in lkf.openStream()) {
+      lkfBytes.addAll(c);
+    }
+    expect(utf8.decode(lkfBytes), 'L/S');
+
+    final threeMiB = Uint8List(3 * 1024 * 1024)
+      ..fillRange(0, 3 * 1024 * 1024, 0x41);
+    final h3 = await reg.register(ctrl.stateStore, threeMiB);
+    expect(h3.byteLength, 3 * 1024 * 1024);
+    expect(
+      () => reg.prepareSubstitutions(
+        ctrl.stateStore,
+        '__X__' * 44,
+        <ClientBlobSubstitution>[
+          ClientBlobSubstitution(
+            placeholder: '__X__',
+            blobId: h3.blobId,
+            encoding: 'utf8',
+          ),
+        ],
+        owner: const BlobOwner(),
+      ),
+      throwsA(isA<BlobBudgetExceededException>()),
+    );
+    reg.release(ctrl.stateStore, h3.blobId);
+
+    ctrl.secureStorageAdapter = InMemorySecureStorageAdapter();
+    await ctrl.actionDispatcher.dispatchAction(
+      runScript('''
+        Aether.secureStorage.set('bk', 'sk-fl-combo', { allowedHosts: ['127.0.0.1'] })
+          .then(() => Promise.all([
+            fetch('$base/r301put', { method: 'PUT', bodyBlobId: '${hSmall.blobId}' }),
+            fetch('$base/combo', {
+              method: 'POST',
+              body: '__D__',
+              bodyBlobSubstitutions: { '__D__': { blobId: '${bShort.blobId}', encoding: 'base64' } },
+              secretHeaders: [{ headerName: 'Authorization', secretKey: 'bk', prefix: 'Bearer ' }],
+              responseType: 'blob'
+            }).then(r => Aether.write('combo_id', r.blob.blobId))
+          ]))
+          .then(() => Aether.write('done_extra', '1'));
+      '''),
+    );
+    await waitKey(ctrl.stateStore, 'done_extra');
+    expect(seenMethods['/after301put'], 'GET');
+    expect(seenBodies['/after301put'], isEmpty);
+    final comboId = ctrl.stateStore.getString('combo_id')!;
+    expect(
+      utf8.decode((await reg.read(ctrl.stateStore, comboId))!),
+      'Bearer sk-fl-combo',
+    );
+
+    final pngBytes = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    );
+    final hPng = await reg.register(
+      ctrl.stateStore,
+      pngBytes,
+      mimeType: 'image/png',
+    );
+    final blobUrl = '${AetherBlobRegistry.urlPrefix}${hPng.blobId}';
+    final extracted = AetherBlobRegistry.extractBlobIdFromUrl(blobUrl);
+    expect(extracted, hPng.blobId);
+    final statPng = reg.stat(ctrl.stateStore, extracted!);
+    expect(AetherBlobRegistry.isSafeImageMime(statPng!.mimeType), isTrue);
+    expect(AetherBlobRegistry.isSafeImageMime('image/svg+xml'), isFalse);
+    final rawPng = (await reg.read(ctrl.stateStore, extracted))!;
+    final codec = await ui.instantiateImageCodec(rawPng);
+    final frame = await codec.getNextFrame();
+    expect(frame.image.width, 1);
+    expect(frame.image.height, 1);
+    frame.image.dispose();
+    codec.dispose();
+
+    // 6. dispose() unlinks remaining spilled temp files.
+    final dlFile = reg.backingFile(ctrl.stateStore, dlId);
+    expect(dlFile, isNotNull);
+    expect(dlFile!.existsSync(), isTrue);
+    ctrl.dispose();
+    expect(dlFile.existsSync(), isFalse);
   });
 }
 

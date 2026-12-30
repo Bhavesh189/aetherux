@@ -161,6 +161,34 @@ public class ImageCache {
     return renderSimpleSvgImage(from: data, maxPixelSize: maxPixelSize)
   }
 
+  private static let strictRasterUTIs: Set<String> = [
+    "public.png",
+    "public.jpeg",
+    "com.compuserve.gif",
+    "org.webmproject.webp",
+    "public.heic",
+    "public.heif",
+    "public.tiff",
+    "com.microsoft.bmp",
+    "com.microsoft.ico",
+    "public.avif",
+  ]
+
+  /// Strictly decodes raster image bytes via `CGImageSource` with an explicit UTI allowlist,
+  /// never falling back to `PlatformImage(data:)` or SVG/PDF rendering (used for `aether-blob://`).
+  static func decodeStrictRasterImage(from data: Data) -> PlatformImage? {
+    let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary),
+      let uti = CGImageSourceGetType(source) as String?,
+      strictRasterUTIs.contains(uti.lowercased()),
+      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else {
+      return nil
+    }
+    let image = PlatformImage(cgImage: cgImage)
+    return image.preparingForDisplay() ?? image
+  }
+
   private static let svgViewBoxRegex = try? NSRegularExpression(
     pattern: #"viewBox=["']\s*(-?[0-9.]+)[\s,]+(-?[0-9.]+)[\s,]+([0-9.]+)[\s,]+([0-9.]+)\s*["']"#
   )
@@ -1089,6 +1117,9 @@ struct CachedImage: View {
   var loadsLazily: Bool = false
   /// How a network download is made: priority, credentials and referrer (`fetchImage`).
   var fetchOptions: ImageFetchOptions = .default
+  /// Owning `StateStore` and `BlobOwner` for resolving `aether-blob://` URIs (never cached globally).
+  var stateStore: StateStore? = nil
+  var blobOwner: BlobOwner? = nil
 
   @State private var uiImage: PlatformImage? = nil
   /// The `urlString` that `uiImage` was loaded for, so a URL change drops the previous bitmap
@@ -1116,7 +1147,8 @@ struct CachedImage: View {
   ) -> PlatformImage? {
     if let loaded, loadedUrl == url { return loaded }
     if hasPostProcess { return nil }
-    guard !url.isEmpty, !url.hasPrefix("asset://") else { return nil }
+    guard !url.isEmpty, !url.hasPrefix("asset://"), !url.hasPrefix(AetherBlobRegistry.urlPrefix)
+    else { return nil }
     return ImageCache.memoryCache.object(
       forKey: ImageCache.cacheKey(for: url, scope: scope) as NSString)
   }
@@ -1203,9 +1235,14 @@ struct CachedImage: View {
         }
       }
       .task {
-        guard fullResImage == nil, let fullUrl = fullResUrl, !fullUrl.isEmpty,
-          let url = ImageCache.source(for: fullUrl, scope: imageScope).resolved
-        else { return }
+        guard fullResImage == nil, let fullUrl = fullResUrl, !fullUrl.isEmpty else { return }
+        if fullUrl.hasPrefix(AetherBlobRegistry.urlPrefix) {
+          if let image = await loadSingleSource(fullUrl, decodePlaceholderOnSlowPath: false) {
+            fullResImage = image
+          }
+          return
+        }
+        guard let url = ImageCache.source(for: fullUrl, scope: imageScope).resolved else { return }
         if let image = await Self.fetchImage(url: url) {
           fullResImage = image
         }
@@ -1271,6 +1308,25 @@ struct CachedImage: View {
   ) async -> PlatformImage? {
     if requested.isEmpty {
       return nil
+    }
+
+    if requested.hasPrefix(AetherBlobRegistry.urlPrefix) {
+      guard let blobId = AetherBlobRegistry.extractBlobIdFromUrl(requested),
+        let store = stateStore,
+        let owner = blobOwner,
+        owner.isTrusted && !owner.isMcpGuest
+      else {
+        return nil
+      }
+      return await runDetachedImageLoad {
+        guard let handle = AetherBlobRegistry.shared.stat(store: store, blobId: blobId, owner: owner),
+          AetherBlobRegistry.isSafeImageMime(handle.mimeType),
+          let data = AetherBlobRegistry.shared.read(store: store, blobId: blobId, owner: owner)
+        else {
+          return nil
+        }
+        return ImageCache.decodeStrictRasterImage(from: data)
+      }
     }
 
     if requested.hasPrefix("data:image") {
