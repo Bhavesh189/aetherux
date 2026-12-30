@@ -80,7 +80,7 @@ import org.robolectric.annotation.GraphicsMode
  * CSS ground truth, and Android vs iOS).
  *
  * Evaluates:
- * - **Tier A (69 Synthetic Fixed-Leaf Flexbox Cases)**: Isolates container layout math
+ * - **Tier A (76 Synthetic Fixed-Leaf Flexbox Cases)**: Isolates container layout math
  *   (`flex_grow`, `flex_shrink`, `min/max` clamping, `justify_content`, `align_items`,
  *   `align_self`, `gap`, `padding`/`margin` border-box, `flex_wrap`, `%` sizing, `aspect_ratio`,
  *   3-level nested dashboard) using explicitly-sized leaf boxes so font metrics cannot mask
@@ -779,12 +779,12 @@ class FlexLayoutBoundsTest {
   fun evaluateCrossPlatformFlexLayoutCorpus() {
     useFonts(FontMode.TEST)
     val run = standardRun(FontMode.TEST)
-    assertThat(run.tierACases).isEqualTo(69)
+    assertThat(run.tierACases).isEqualTo(76)
     assertThat(run.routeBounds).hasSize(18)
     // Tier B floors are against the themed Web reference (app tokens and global stylesheet
     // applied, conformance/flex_layout_conformance_test.rs).
-    assertThat(run.tierAPassed).isEqualTo(69)
-    assertThat(run.tierAMatched1dp).isEqualTo(315)
+    assertThat(run.tierAPassed).isEqualTo(76)
+    assertThat(run.tierAMatched1dp).isEqualTo(337)
     // Measured against the corpus regenerated with every node's id kept and no desktop
     // scrollbar gutter (flex_layout_conformance_test.rs); the routes now carry 16 fewer
     // structural containers than when these floors were first set (Lesson 16's editor
@@ -863,8 +863,8 @@ class FlexLayoutBoundsTest {
         "routes=${fast.flatNodes} zoo=$zooFlatNodes"
     )
     val fixed = allowlist.filter { it !in diverged }.sorted()
-    assertThat(fast.tierAPassed).isEqualTo(69)
-    assertThat(fast.tierAMatched1dp).isEqualTo(315)
+    assertThat(fast.tierAPassed).isEqualTo(76)
+    assertThat(fast.tierAMatched1dp).isEqualTo(337)
     // Lazy lists only compose what is on screen (the first 640dp), so the fast path captures
     // fewer route nodes than the eager standard tree. Floors measured when the mode was added.
     assertThat(fast.structCaptured).isAtLeast(FAST_STRUCT_CAPTURED_FLOOR)
