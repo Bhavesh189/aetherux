@@ -470,6 +470,39 @@ enum MemoryPressure {
   }
 }
 
+private struct LocationBackToolbarModifier: ViewModifier {
+  let active: Bool
+  let stateStore: StateStore
+
+  func body(content: Content) -> some View {
+    content
+      .navigationBarBackButtonHidden(active)
+      .toolbar {
+        if active {
+          #if os(iOS)
+            ToolbarItem(placement: .navigationBarLeading) {
+              Button {
+                _ = RouterLocationRegistry.shared.pop(for: stateStore)
+              } label: {
+                Image(systemName: "chevron.backward")
+              }
+              .accessibilityLabel("Back")
+            }
+          #else
+            ToolbarItem(placement: .navigation) {
+              Button {
+                _ = RouterLocationRegistry.shared.pop(for: stateStore)
+              } label: {
+                Image(systemName: "chevron.backward")
+              }
+              .accessibilityLabel("Back")
+            }
+          #endif
+        }
+      }
+  }
+}
+
 /// Progressive SwiftUI canvas container
 public struct AetherHost: View {
   private var viewportState: AetherHostState
@@ -488,6 +521,7 @@ public struct AetherHost: View {
   @State private var redrawTrigger = UUID()
   @State private var navigationStack: [ScreenFrame] = []
   @State private var internalPath: [ScreenFrame] = []
+  @State private var canPopLocation = false
   private let frameHistory = RouterFrameHistory()
   private let agentToolsAttachment = AgentToolsAttachmentTracker()
   @State private var activeScreenTransition: AnyTransition = .identity
@@ -576,6 +610,10 @@ public struct AetherHost: View {
           }
         }
         .transition(activeScreenTransition)
+        .modifier(
+          LocationBackToolbarModifier(
+            active: canPopLocation && internalPath.isEmpty, stateStore: stateStore)
+        )
         .navigationDestination(for: ScreenFrame.self) { frame in
           VStack {
             let frameVp = frame.frameViewportState ?? viewportState
@@ -591,6 +629,10 @@ public struct AetherHost: View {
             }
           }
           .transition(activeScreenTransition)
+          .modifier(
+            LocationBackToolbarModifier(
+              active: canPopLocation && internalPath.last == frame, stateStore: stateStore)
+          )
         }
       }
       .onValueChange(of: internalPath) { newPath in
@@ -633,6 +675,7 @@ public struct AetherHost: View {
           .transition(
             dynamicScreenTransition(for: stateStore, fallbackToken: activeToken)
           )
+          .modifier(LocationBackToolbarModifier(active: canPopLocation, stateStore: stateStore))
         } else {
           Text("Loading structural node: \(rootId)...")
         }
@@ -740,6 +783,7 @@ public struct AetherHost: View {
     // than the previous route's.
     stateStore.setRouteTrusted(trusted: false)
     _ = stateStore.resetRouteState()
+    RouterLocationRegistry.shared.clear(for: stateStore)
     RouteTrustRegistry.shared.register(targetTrust, for: stateStore)
     do {
       try applyAetherLayout(
@@ -913,6 +957,7 @@ public struct AetherHost: View {
         RouteTrustRegistry.shared.register(currentTrust, for: stateStore)
         ViewportRegistry.shared.register(viewportState, for: stateStore)
         ViewportOverlayRegistry.shared.register(activeOverlayVpState, for: stateStore)
+        canPopLocation = RouterLocationRegistry.shared.canPop(for: stateStore)
         onViewAppear(geometry: geometry)
       }
       .onDisappear {
@@ -977,6 +1022,11 @@ public struct AetherHost: View {
         NotificationCenter.default.publisher(for: RuntimeEnv.stateStorePatchTrigger)
       ) { _ in
         handleStateStorePatchTrigger()
+      }
+      .onReceive(
+        NotificationCenter.default.publisher(for: RouterLocationRegistry.didChangeNotification)
+      ) { _ in
+        canPopLocation = RouterLocationRegistry.shared.canPop(for: stateStore)
       }
       .onReceive(StateChangeDrain.drain(for: stateStore).events) { event in
         handleDrainedChanges(event)

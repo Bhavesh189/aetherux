@@ -45,6 +45,7 @@ globalThis._aether_plugin_queue = {
     }
   }
 };
+const __aether_active_rloc_ids__ = Object.create(null);
 // Returns whether a callback with that id was registered in this realm, so
 // the host can find the realm a pending callback belongs to.
 globalThis._aether_resolve_callback = function(callbackId, success, result) {
@@ -56,7 +57,7 @@ globalThis._aether_resolve_callback = function(callbackId, success, result) {
       if (globalThis.console && globalThis.console.error) globalThis.console.error(e);
     }
     const cbStr = String(callbackId);
-    if (cbStr.indexOf('sse_') !== 0) {
+    if (cbStr.indexOf('sse_') !== 0 && !__aether_active_rloc_ids__[cbStr]) {
       delete globalThis._aether_callbacks[callbackId];
     }
     return true;
@@ -196,6 +197,380 @@ const __aether_sse__ = Object.freeze((function() {
   };
 })());
 
+const __aether_router_loc__ = Object.freeze((function() {
+  const MAX_SEARCH = 65536;
+  const MAX_HASH = 65536;
+  const MAX_STATE = 262144;
+  const MAX_TITLE = 4096;
+  const MAX_STORES = 32;
+  let seq = 0;
+  const storeStates = Object.create(null);
+  const storeOrder = [];
+
+  function decodePart(s) {
+    try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (_) { return s; }
+  }
+
+  function encodePart(s) {
+    return encodeURIComponent(s)
+      .replace(/[!'()~]/g, function(c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); })
+      .replace(/%20/g, '+');
+  }
+
+  function parseRoute(raw) {
+    const str = typeof raw === 'string' ? raw : '';
+    const hIdx = str.indexOf('#');
+    const hash = hIdx >= 0 && hIdx + 1 < str.length ? str.slice(hIdx) : '';
+    const beforeHash = hIdx >= 0 ? str.slice(0, hIdx) : str;
+    const qIdx = beforeHash.indexOf('?');
+    const search = qIdx >= 0 && qIdx + 1 < beforeHash.length ? beforeHash.slice(qIdx) : '';
+    const pathname = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+    return { pathname: pathname, search: search, hash: hash };
+  }
+
+  function dropCallback(st, sendUnsub) {
+    if (!st.subId) return;
+    const old = st.subId;
+    st.subId = null;
+    delete __aether_active_rloc_ids__[old];
+    delete globalThis._aether_callbacks[old];
+    if (sendUnsub) {
+      globalThis._aether_plugin_queue.push({
+        plugin: 'router',
+        method: 'locationUnsubscribe',
+        callbackId: '',
+        params: { subscriptionId: old }
+      });
+    }
+  }
+
+  function flushPending(st) {
+    if (st.pendingUnsub.length > 0) {
+      const ids = st.pendingUnsub.splice(0, st.pendingUnsub.length);
+      for (let i = 0; i < ids.length; i++) {
+        globalThis._aether_plugin_queue.push({
+          plugin: 'router',
+          method: 'locationUnsubscribe',
+          callbackId: '',
+          params: { subscriptionId: ids[i] }
+        });
+      }
+    }
+    if (st.needsSub) {
+      st.needsSub = false;
+      if (st.listeners.length > 0 || st.hasPushed) ensureSubscribed(st);
+    }
+  }
+
+  function dropOrDefer(st, canMutate) {
+    if (!st.subId) return;
+    if (canMutate) {
+      dropCallback(st, true);
+    } else {
+      st.pendingUnsub.push(st.subId);
+      dropCallback(st, false);
+    }
+  }
+
+  function getStoreState(canMutate) {
+    const ctx = __aether_router_loc_context__();
+    const sid = ctx && typeof ctx.storeId === 'string' ? ctx.storeId : '0';
+    const epoch = ctx && typeof ctx.epoch === 'string' ? ctx.epoch : '0:';
+    const route = ctx && typeof ctx.route === 'string' ? ctx.route : '';
+    const activeRoute = ctx && typeof ctx.activeRoute === 'string' ? ctx.activeRoute : '';
+    let st = storeStates[sid];
+    if (!st) {
+      if (storeOrder.length >= MAX_STORES) {
+        const oldest = storeOrder.shift();
+        if (oldest !== undefined && storeStates[oldest]) {
+          dropCallback(storeStates[oldest], false);
+          delete storeStates[oldest];
+        }
+      }
+      const p = parseRoute(route);
+      st = {
+        sid: sid,
+        epoch: epoch,
+        seedRoute: route,
+        activeRoute: activeRoute,
+        subId: null,
+        hasPushed: false,
+        listeners: [],
+        pendingUnsub: [],
+        needsSub: false,
+        cur: { pathname: p.pathname, search: p.search, hash: p.hash, stateJson: 'null', hasTitle: false, title: '' }
+      };
+      storeStates[sid] = st;
+      storeOrder.push(sid);
+      return st;
+    }
+    const oIdx = storeOrder.indexOf(sid);
+    if (oIdx >= 0 && oIdx !== storeOrder.length - 1) {
+      storeOrder.splice(oIdx, 1);
+      storeOrder.push(sid);
+    }
+    if (epoch !== st.epoch) {
+      // Full route swap / native clear: native registry already cleared subscribers.
+      const p = parseRoute(route);
+      st.epoch = epoch;
+      st.seedRoute = route;
+      st.activeRoute = activeRoute;
+      st.hasPushed = false;
+      st.pendingUnsub = [];
+      st.needsSub = false;
+      for (let i = 0; i < st.listeners.length; i++) st.listeners[i].active = false;
+      st.listeners = [];
+      dropCallback(st, false);
+      st.cur = { pathname: p.pathname, search: p.search, hash: p.hash, stateJson: 'null', hasTitle: false, title: '' };
+    } else if (activeRoute && st.activeRoute !== '' && activeRoute !== st.activeRoute) {
+      // In-page `<Router>` switch (from one non-empty route to another) while `_aether_loc_route`
+      // stays on the host deep link. Keep `st.seedRoute = route` so subsequent reads do not
+      // re-seed back from `_aether_loc_route`. Transitioning `'' -> initial` preserves deep-link
+      // query params when `<Router initial="/home">` mounts after the first read.
+      const p = parseRoute(activeRoute);
+      st.activeRoute = activeRoute;
+      st.seedRoute = route;
+      st.hasPushed = false;
+      dropOrDefer(st, canMutate);
+      st.cur = { pathname: p.pathname, search: p.search, hash: p.hash, stateJson: 'null', hasTitle: false, title: '' };
+      if (st.listeners.length > 0) {
+        if (canMutate) ensureSubscribed(st);
+        else st.needsSub = true;
+      }
+    } else {
+      if (activeRoute !== st.activeRoute) st.activeRoute = activeRoute;
+      if (route !== st.seedRoute) {
+        // Seed route updated without native clear: unsubscribe old native callback, re-subscribe if listened.
+        const p = parseRoute(route);
+        st.seedRoute = route;
+        st.hasPushed = false;
+        dropOrDefer(st, canMutate);
+        st.cur = { pathname: p.pathname, search: p.search, hash: p.hash, stateJson: 'null', hasTitle: false, title: '' };
+        if (st.listeners.length > 0) {
+          if (canMutate) ensureSubscribed(st);
+          else st.needsSub = true;
+        }
+      }
+    }
+    if (canMutate) flushPending(st);
+    return st;
+  }
+
+  function mergeSearch(currentSearch, query) {
+    if (!query || typeof query !== 'object') return currentSearch;
+    const entries = [];
+    if (currentSearch && currentSearch.charAt(0) === '?') {
+      const rawPairs = currentSearch.slice(1).split('&');
+      for (let i = 0; i < rawPairs.length; i++) {
+        const pair = rawPairs[i];
+        if (!pair) continue;
+        const eq = pair.indexOf('=');
+        if (eq < 0) entries.push([decodePart(pair), '']);
+        else entries.push([decodePart(pair.slice(0, eq)), decodePart(pair.slice(eq + 1))]);
+      }
+    }
+    const keys = Object.keys(query);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = query[k];
+      if (v === undefined) continue;
+      if (v === null) {
+        for (let j = entries.length - 1; j >= 0; j--) {
+          if (entries[j][0] === k) entries.splice(j, 1);
+        }
+      } else {
+        const sv = String(v);
+        let replaced = false;
+        for (let j = 0; j < entries.length; j++) {
+          if (entries[j][0] === k) {
+            if (!replaced) { entries[j][1] = sv; replaced = true; }
+            else { entries.splice(j, 1); j--; }
+          }
+        }
+        if (!replaced) entries.push([k, sv]);
+      }
+    }
+    if (entries.length === 0) return '';
+    const out = [];
+    for (let i = 0; i < entries.length; i++) {
+      out.push(encodePart(entries[i][0]) + '=' + encodePart(entries[i][1]));
+    }
+    return '?' + out.join('&');
+  }
+
+  function snapshot(c) {
+    let parsed = null;
+    if (c.stateJson && c.stateJson !== 'null') {
+      try { parsed = JSON.parse(c.stateJson); } catch (_) { parsed = null; }
+    }
+    const loc = { pathname: c.pathname, search: c.search, hash: c.hash, state: parsed };
+    if (c.hasTitle) loc.title = c.title;
+    return loc;
+  }
+
+  function emit(st, source) {
+    if (st.listeners.length === 0) return;
+    const snap = st.listeners.slice();
+    const c = st.cur;
+    for (let i = 0; i < snap.length; i++) {
+      if (!snap[i].active) continue;
+      try {
+        snap[i].fn(snapshot(c), { source: source });
+      } catch (e) {
+        if (globalThis.console && globalThis.console.error) globalThis.console.error(e);
+      }
+    }
+  }
+
+  function maybeUnsubscribe(st) {
+    if (st.subId && st.listeners.length === 0 && !st.hasPushed) {
+      dropCallback(st, true);
+    }
+  }
+
+  function ensureSubscribed(st) {
+    if (st.subId) return;
+    const id = 'rloc_' + (++seq) + '_' + Math.random().toString(36).substring(2, 9);
+    const ownerSid = st.sid;
+    const ownerEpoch = st.epoch;
+    st.subId = id;
+    __aether_active_rloc_ids__[id] = true;
+    globalThis._aether_callbacks[id] = function(success, result) {
+      const live = storeStates[ownerSid];
+      if (!live || live.subId !== id || live.epoch !== ownerEpoch || !success) return;
+      const body = result && typeof result.body === 'string' ? result.body : '';
+      if (!body) return;
+      let env;
+      try { env = JSON.parse(body); } catch (_) { return; }
+      if (!env || typeof env !== 'object' || env.kind !== 'pop') return;
+      if (typeof env.search !== 'string' || typeof env.hash !== 'string') return;
+      const synced = getStoreState();
+      if (synced !== live || live.subId !== id) return;
+      const nextStateJson = typeof env.stateJson === 'string' && env.stateJson ? env.stateJson : 'null';
+      const nextHasTitle = env.hasTitle === true;
+      const nextTitle = nextHasTitle && typeof env.title === 'string' ? env.title : '';
+      live.cur = {
+        pathname: typeof env.pathname === 'string' ? env.pathname : live.cur.pathname,
+        search: env.search,
+        hash: env.hash,
+        stateJson: nextStateJson,
+        hasTitle: nextHasTitle,
+        title: nextTitle
+      };
+      if (typeof env.depth === 'number' && env.depth <= 1) {
+        live.hasPushed = false;
+      }
+      emit(live, 'pop');
+      maybeUnsubscribe(live);
+    };
+    try {
+      globalThis._aether_plugin_queue.push({
+        plugin: 'router',
+        method: 'locationSubscribe',
+        callbackId: id,
+        params: { subscriptionId: id }
+      });
+    } catch (e) {
+      dropCallback(st, false);
+      throw e;
+    }
+  }
+
+  function update(opts, replace) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (o.pathname !== undefined) {
+      throw new TypeError('SecurityError: same-route location update cannot change pathname');
+    }
+    const st = getStoreState(true);
+    const base = st.cur;
+    const nextSearch = o.query !== undefined ? mergeSearch(base.search, o.query) : base.search;
+    let nextHash = base.hash;
+    if (o.hash !== undefined) {
+      if (o.hash === null || o.hash === '') nextHash = '';
+      else {
+        const hs = String(o.hash);
+        nextHash = hs === '#' ? '' : (hs.charAt(0) === '#' ? hs : '#' + hs);
+      }
+    }
+    let nextStateJson;
+    if (o.state === undefined) {
+      nextStateJson = replace ? base.stateJson : 'null';
+    } else if (o.state === null) {
+      nextStateJson = 'null';
+    } else {
+      const raw = __aether_canonical_json__(o.state);
+      if (raw === undefined) {
+        throw new TypeError('Location state must be JSON-serializable');
+      }
+      if (raw.length > MAX_STATE) throw new RangeError('Location state exceeds 262144 bytes');
+      nextStateJson = raw;
+    }
+    const hasTitle = o.title !== undefined && o.title !== null;
+    const nextTitle = hasTitle ? String(o.title) : '';
+    if (nextSearch.length > MAX_SEARCH) throw new RangeError('Location search exceeds 65536 bytes');
+    if (nextHash.length > MAX_HASH) throw new RangeError('Location hash exceeds 65536 bytes');
+    if (hasTitle && nextTitle.length > MAX_TITLE) throw new RangeError('Location title exceeds 4096 bytes');
+    if (!replace && nextSearch === base.search && nextHash === base.hash && nextStateJson === base.stateJson) {
+      return;
+    }
+    // Validate & queue updateLocation BEFORE ensuring a subscription so a rejected
+    // multi-byte UTF-8 payload never leaks an orphan `locationSubscribe`.
+    globalThis._aether_plugin_queue.push({
+      plugin: 'router',
+      method: 'updateLocation',
+      callbackId: '',
+      params: {
+        search: nextSearch,
+        hash: nextHash,
+        stateJson: nextStateJson,
+        hasTitle: hasTitle,
+        title: nextTitle,
+        replace: !!replace
+      }
+    });
+    if (!replace) {
+      st.hasPushed = true;
+      ensureSubscribed(st);
+    }
+    st.cur = {
+      pathname: base.pathname,
+      search: nextSearch,
+      hash: nextHash,
+      stateJson: nextStateJson,
+      hasTitle: hasTitle ? true : base.hasTitle,
+      title: hasTitle ? nextTitle : base.title
+    };
+    emit(st, replace ? 'replace' : 'push');
+  }
+
+  return {
+    location: function() { return snapshot(getStoreState(false).cur); },
+    pushLocation: function(opts) { update(opts, false); },
+    replaceLocation: function(opts) { update(opts, true); },
+    onLocationChange: function(cb) {
+      if (typeof cb !== 'function') return function() {};
+      const st = getStoreState(true);
+      const entry = { fn: cb, active: true };
+      st.listeners.push(entry);
+      try {
+        ensureSubscribed(st);
+      } catch (e) {
+        entry.active = false;
+        const i = st.listeners.indexOf(entry);
+        if (i >= 0) st.listeners.splice(i, 1);
+        throw e;
+      }
+      return function() {
+        if (!entry.active) return;
+        entry.active = false;
+        const idx = st.listeners.indexOf(entry);
+        if (idx >= 0) st.listeners.splice(idx, 1);
+        maybeUnsubscribe(st);
+      };
+    }
+  };
+})());
+
 globalThis.Aether = {
   state: new Proxy({}, {
     get(target, prop) { return typeof prop === 'symbol' ? undefined : globalThis.Aether.read(String(prop)); },
@@ -223,12 +598,23 @@ globalThis.Aether = {
       var transition = (options && options.transition) || '';
       globalThis._aether_plugin_queue.push({plugin: 'router', method: 'push', callbackId: '', params: {path: path, transition: transition}});
     },
+    replace: function(path, options) {
+      var transition = (options && options.transition) || '';
+      globalThis._aether_plugin_queue.push({plugin: 'router', method: 'replace', callbackId: '', params: {path: path, transition: transition}});
+    },
+    back: function() {
+      globalThis._aether_plugin_queue.push({plugin: 'router', method: 'pop', callbackId: '', params: {}});
+    },
     pop: function() {
       globalThis._aether_plugin_queue.push({plugin: 'router', method: 'pop', callbackId: '', params: {}});
     },
     reload: function() {
       globalThis._aether_plugin_queue.push({plugin: 'router', method: 'reload', callbackId: '', params: {}});
-    }
+    },
+    location: function() { return __aether_router_loc__.location(); },
+    pushLocation: function(opts) { __aether_router_loc__.pushLocation(opts); },
+    replaceLocation: function(opts) { __aether_router_loc__.replaceLocation(opts); },
+    onLocationChange: function(cb) { return __aether_router_loc__.onLocationChange(cb); }
   },
   refresh: function() {
     globalThis._aether_plugin_queue.push({plugin: 'system', method: 'refresh', callbackId: '', params: {}});
@@ -1812,6 +2198,7 @@ pub(crate) const FREEZE_JS: &str = r#"
     '__aether_read_value__', '__aether_write_value__',
     '__aether_get_entity__', '__aether_parse_json_view__',
     '__aether_enqueue_plugin__', '__aether_mcp_app_call__', '__aether_console_log__',
+    '__aether_router_loc_context__', '__aether_canonical_json__',
     '__aether_format_number__', '__aether_parse_number__', '__aether_format_date_time__',
     '__aether_format_relative_time__', '__aether_format_list__',
     '__aether_format_message__', '__aether_message_exists__', '__aether_to_fixed__',

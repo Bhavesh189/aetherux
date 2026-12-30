@@ -179,14 +179,21 @@ private fun dispatchNativePluginCallWithDepth(
 
   try {
     when (call.requestCase) {
-      ClientPluginCall.RequestCase.ROUTER_PUSH -> {
-        val rawPath = call.routerPush.path
-        val transition = call.routerPush.transition
+      ClientPluginCall.RequestCase.ROUTER_PUSH,
+      ClientPluginCall.RequestCase.ROUTER_REPLACE -> {
+        val isReplace = call.requestCase == ClientPluginCall.RequestCase.ROUTER_REPLACE
+        val rawPath = if (isReplace) call.routerReplace.path else call.routerPush.path
+        val transition = if (isReplace) call.routerReplace.transition else call.routerPush.transition
         val currentRoute = viewportState?.currentRoute?.takeIf { it.isNotEmpty() }
         val navigateCmd =
           ClientCommand(
             type = CommandType.COMMAND_TYPE_NAVIGATE,
-            _navigateParams = ClientNavigateParams(screenId = rawPath, transition = transition),
+            _navigateParams =
+              ClientNavigateParams(
+                screenId = rawPath,
+                replace = isReplace,
+                transition = transition,
+              ),
           )
         val dispatchNavigate: () -> Unit = { routeCommand(navigateCmd, currentRoute) }
 
@@ -238,12 +245,80 @@ private fun dispatchNativePluginCallWithDepth(
         dispatchNavigate()
       }
       ClientPluginCall.RequestCase.ROUTER_POP -> {
+        if (RouterLocationRegistry.pop(stateStore)) {
+          onStateChanged?.invoke()
+          return
+        }
         routeCommand(
           ClientCommand(
             type = CommandType.COMMAND_TYPE_NAVIGATE,
             _navigateParams = ClientNavigateParams(historyDelta = -1),
           )
         )
+      }
+      ClientPluginCall.RequestCase.ROUTER_UPDATE_LOCATION -> {
+        val req = call.routerUpdateLocation
+        val seedRoute =
+          viewportState?.currentRoute?.takeIf { it.isNotEmpty() }
+            ?: stateStore.getState("_aether_loc_route")?.takeIf { it.isNotEmpty() }
+            ?: stateStore.getState("sys.active_route")
+            ?: ""
+        val allowTitle = isTrusted && McpAppGuestRegistry.get(stateStore) == null
+        val vpRef = java.lang.ref.WeakReference(viewportState)
+        val storeRef = java.lang.ref.WeakReference(stateStore)
+        val navRef = java.lang.ref.WeakReference(navigationListener)
+        val titleCallback: ((String) -> Unit)? =
+          if (allowTitle && navigationListener != null) {
+            { nextTitle ->
+              scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                navRef.get()?.onTitleChanged(nextTitle)
+              }
+            }
+          } else {
+            null
+          }
+        val isTitleAllowedNow: () -> Boolean = {
+          val vp = vpRef.get()
+          val st = storeRef.get()
+          vp != null && vp.isTrusted && st != null && !st.isClosed && McpAppGuestRegistry.get(st) == null
+        }
+        val initialTitle = viewportState?.getTitle()?.takeIf { it.isNotEmpty() }
+        RouterLocationRegistry.update(
+          store = stateStore,
+          seedRoute = seedRoute,
+          initialTitle = initialTitle,
+          search = req.search,
+          hash = req.hash,
+          stateJson = req.stateJson,
+          hasTitle = req.hasTitle,
+          title = req.title,
+          replace = req.replace,
+          allowTitle = allowTitle,
+          isTitleAllowedNow = if (allowTitle) isTitleAllowedNow else null,
+          onTitleChanged = titleCallback,
+        )
+      }
+      ClientPluginCall.RequestCase.ROUTER_LOCATION_SUBSCRIBE -> {
+        val subId = call.routerLocationSubscribe.subscriptionId
+        if (subId.isNotEmpty() && callbackId.isNotEmpty() && !stateStore.isClosed) {
+          val storeRef = java.lang.ref.WeakReference(stateStore)
+          RouterLocationRegistry.subscribe(stateStore, subId) { envelope ->
+            val st = storeRef.get()
+            if (st != null && !st.isClosed) {
+              resolvePluginOnJsThread(
+                engine,
+                ClientPluginResult.http(callbackId, 200, envelope),
+                scope,
+              )
+            }
+          }
+        }
+      }
+      ClientPluginCall.RequestCase.ROUTER_LOCATION_UNSUBSCRIBE -> {
+        val subId = call.routerLocationUnsubscribe.subscriptionId
+        if (subId.isNotEmpty()) {
+          RouterLocationRegistry.unsubscribe(stateStore, subId)
+        }
       }
       ClientPluginCall.RequestCase.ROUTER_RELOAD -> {
         try {
@@ -1550,3 +1625,278 @@ private fun sseEventEnvelopeJson(event: String, data: String): String =
 
 private fun sseErrorEnvelopeJson(error: String): String =
   "{\"kind\":\"error\",\"error\":${sseEscapeJson(error)}}"
+
+internal data class RouterLocationEntry(
+  val pathname: String,
+  val search: String,
+  val hash: String,
+  val stateJson: String,
+  val hasTitle: Boolean,
+  val title: String,
+  val allowTitle: Boolean = false,
+)
+
+/**
+ * Per-route in-memory same-route `Aether.router` location stack and pop listeners, keyed by owning
+ * [StateStore]. Cleared on route swap and `StateStore.close()`.
+ */
+internal object RouterLocationRegistry {
+  private const val MAX_STACK_DEPTH = 200
+  private const val MAX_PATHNAME_BYTES = 16 * 1024
+  private const val MAX_SEARCH_BYTES = 64 * 1024
+  private const val MAX_HASH_BYTES = 64 * 1024
+  private const val MAX_STATE_BYTES = 256 * 1024
+  private const val MAX_TITLE_BYTES = 4 * 1024
+  private val nextEpoch = java.util.concurrent.atomic.AtomicLong(1L)
+
+  private class StoreBox {
+    val stack = ArrayList<RouterLocationEntry>()
+    val subscribers = LinkedHashMap<String, (String) -> Unit>()
+    val canPopObservers = ArrayList<(Boolean) -> Unit>()
+    var onTitleChanged: ((String) -> Unit)? = null
+    var isTitleAllowedNow: () -> Boolean = { false }
+  }
+
+  private val lock = Any()
+  private val byStore = java.util.IdentityHashMap<StateStore, StoreBox>()
+
+  private fun truncateUtf8(value: String, maxBytes: Int): String {
+    val bytes = value.toByteArray(Charsets.UTF_8)
+    if (bytes.size <= maxBytes) return value
+    var end = maxBytes
+    while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+    return String(bytes, 0, end, Charsets.UTF_8)
+  }
+
+  private fun parseRoute(raw: String): Triple<String, String, String> {
+    val hIdx = raw.indexOf('#')
+    val hash =
+      if (hIdx >= 0 && hIdx + 1 < raw.length) truncateUtf8(raw.substring(hIdx), MAX_HASH_BYTES) else ""
+    val beforeHash = if (hIdx >= 0) raw.substring(0, hIdx) else raw
+    val qIdx = beforeHash.indexOf('?')
+    val search =
+      if (qIdx >= 0 && qIdx + 1 < beforeHash.length) {
+        truncateUtf8(beforeHash.substring(qIdx), MAX_SEARCH_BYTES)
+      } else {
+        ""
+      }
+    val pathname = truncateUtf8(if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash, MAX_PATHNAME_BYTES)
+    return Triple(pathname, search, hash)
+  }
+
+  private fun popEnvelopeJson(entry: RouterLocationEntry, depth: Int): String =
+    "{\"kind\":\"pop\",\"pathname\":${sseEscapeJson(entry.pathname)}" +
+      ",\"search\":${sseEscapeJson(entry.search)}" +
+      ",\"hash\":${sseEscapeJson(entry.hash)}" +
+      ",\"stateJson\":${sseEscapeJson(entry.stateJson)}" +
+      ",\"hasTitle\":${entry.hasTitle && entry.allowTitle}" +
+      ",\"title\":${sseEscapeJson(if (entry.allowTitle) entry.title else "")}" +
+      ",\"source\":\"pop\",\"depth\":$depth}"
+
+  fun seedRoute(store: StateStore, route: String) {
+    if (!store.isClosed && route.isNotEmpty()) {
+      store.setState("_aether_loc_route", route)
+    }
+  }
+
+  fun update(
+    store: StateStore,
+    seedRoute: String,
+    initialTitle: String? = null,
+    search: String,
+    hash: String,
+    stateJson: String,
+    hasTitle: Boolean,
+    title: String,
+    replace: Boolean,
+    allowTitle: Boolean = false,
+    isTitleAllowedNow: (() -> Boolean)? = null,
+    onTitleChanged: ((String) -> Unit)? = null,
+  ): Boolean {
+    if (store.isClosed) return false
+    val normSearch = if (search == "?") "" else search
+    val normHash = if (hash == "#") "" else hash
+    val normState = stateJson.ifEmpty { "null" }
+    val effHasTitle = allowTitle && hasTitle
+    val effTitle = if (effHasTitle) title else ""
+    if (
+      (normSearch.isNotEmpty() && !normSearch.startsWith("?")) ||
+        (normHash.isNotEmpty() && !normHash.startsWith("#")) ||
+        normSearch.toByteArray(Charsets.UTF_8).size > MAX_SEARCH_BYTES ||
+        normHash.toByteArray(Charsets.UTF_8).size > MAX_HASH_BYTES ||
+        normState.toByteArray(Charsets.UTF_8).size > MAX_STATE_BYTES ||
+        (effHasTitle && effTitle.toByteArray(Charsets.UTF_8).size > MAX_TITLE_BYTES)
+    ) {
+      return false
+    }
+    var observersToNotify: List<(Boolean) -> Unit> = emptyList()
+    var newCanPop = false
+    var titleToApply: String? = null
+    synchronized(lock) {
+      val box = byStore.getOrPut(store) { StoreBox() }
+      if (allowTitle) {
+        if (onTitleChanged != null) box.onTitleChanged = onTitleChanged
+        if (isTitleAllowedNow != null) box.isTitleAllowedNow = isTitleAllowedNow
+      }
+      if (box.stack.isEmpty()) {
+        val (p, s, h) = parseRoute(seedRoute)
+        val initHasTitle = allowTitle && initialTitle != null
+        box.stack.add(
+          RouterLocationEntry(
+            pathname = p,
+            search = s,
+            hash = h,
+            stateJson = "null",
+            hasTitle = initHasTitle,
+            title = if (initHasTitle) initialTitle!! else "",
+            allowTitle = initHasTitle,
+          )
+        )
+      }
+      val wasCanPop = box.stack.size > 1
+      val top = box.stack[box.stack.lastIndex]
+      if (
+        !replace &&
+          top.search == normSearch &&
+          top.hash == normHash &&
+          top.stateJson == normState
+      ) {
+        return true
+      }
+      val inheritTitle = allowTitle && !effHasTitle && top.allowTitle && top.hasTitle
+      val entry =
+        RouterLocationEntry(
+          pathname = top.pathname,
+          search = normSearch,
+          hash = normHash,
+          stateJson = normState,
+          hasTitle = effHasTitle || inheritTitle,
+          title = when {
+            effHasTitle -> effTitle
+            inheritTitle -> top.title
+            else -> ""
+          },
+          allowTitle = effHasTitle || inheritTitle,
+        )
+      if (replace) {
+        box.stack[box.stack.lastIndex] = entry
+      } else {
+        if (box.stack.size >= MAX_STACK_DEPTH) box.stack.removeAt(0)
+        box.stack.add(entry)
+      }
+      newCanPop = box.stack.size > 1
+      if (newCanPop != wasCanPop && box.canPopObservers.isNotEmpty()) {
+        observersToNotify = box.canPopObservers.toList()
+      }
+      if (effHasTitle && onTitleChanged != null && (!top.hasTitle || top.title != effTitle)) {
+        titleToApply = effTitle
+      }
+    }
+    titleToApply?.let { t -> onTitleChanged?.invoke(t) }
+    for (obs in observersToNotify) obs(newCanPop)
+    return true
+  }
+
+  fun pop(store: StateStore): Boolean {
+    val envelope: String
+    val subs: List<(String) -> Unit>
+    val observersToNotify: List<(Boolean) -> Unit>
+    val newCanPop: Boolean
+    val titleCb: ((String) -> Unit)?
+    val checkAllowed: () -> Boolean
+    val restoredTitle: String?
+    synchronized(lock) {
+      val box = byStore[store] ?: return false
+      if (box.stack.size <= 1) return false
+      val popped = box.stack.removeAt(box.stack.lastIndex)
+      val prev = box.stack[box.stack.lastIndex]
+      newCanPop = box.stack.size > 1
+      envelope = popEnvelopeJson(prev, box.stack.size)
+      subs = box.subscribers.values.toList()
+      observersToNotify = if (!newCanPop) box.canPopObservers.toList() else emptyList()
+      titleCb = box.onTitleChanged
+      checkAllowed = box.isTitleAllowedNow
+      restoredTitle =
+        if (prev.allowTitle && prev.hasTitle && (!popped.hasTitle || prev.title != popped.title)) {
+          prev.title
+        } else {
+          null
+        }
+    }
+    if (restoredTitle != null && !store.isClosed && checkAllowed()) {
+      titleCb?.invoke(restoredTitle)
+    }
+    for (obs in observersToNotify) obs(newCanPop)
+    for (sub in subs) sub(envelope)
+    return true
+  }
+
+  fun canPop(store: StateStore): Boolean =
+    synchronized(lock) { (byStore[store]?.stack?.size ?: 0) > 1 }
+
+  fun depth(store: StateStore): Int = synchronized(lock) { byStore[store]?.stack?.size ?: 0 }
+
+  fun current(store: StateStore): RouterLocationEntry? =
+    synchronized(lock) { byStore[store]?.stack?.lastOrNull() }
+
+  fun subscribe(store: StateStore, subscriptionId: String, callback: (String) -> Unit) {
+    if (store.isClosed) return
+    synchronized(lock) {
+      val box = byStore.getOrPut(store) { StoreBox() }
+      box.subscribers[subscriptionId] = callback
+    }
+  }
+
+  fun unsubscribe(store: StateStore, subscriptionId: String) {
+    synchronized(lock) {
+      val box = byStore[store] ?: return
+      box.subscribers.remove(subscriptionId)
+      if (box.stack.size <= 1 && box.subscribers.isEmpty() && box.canPopObservers.isEmpty()) {
+        byStore.remove(store)
+      }
+    }
+  }
+
+  fun observeCanPop(store: StateStore, observer: (Boolean) -> Unit): () -> Unit {
+    val initial: Boolean
+    synchronized(lock) {
+      val box = byStore.getOrPut(store) { StoreBox() }
+      box.canPopObservers.add(observer)
+      initial = box.stack.size > 1
+    }
+    observer(initial)
+    return {
+      synchronized(lock) {
+        val box = byStore[store]
+        if (box != null) {
+          box.canPopObservers.remove(observer)
+          if (box.stack.size <= 1 && box.subscribers.isEmpty() && box.canPopObservers.isEmpty()) {
+            byStore.remove(store)
+          }
+        }
+      }
+    }
+  }
+
+  fun clear(store: StateStore) {
+    val observers: List<(Boolean) -> Unit>
+    synchronized(lock) {
+      val box = byStore[store]
+      if (box == null) {
+        observers = emptyList()
+      } else {
+        val hadCanPop = box.stack.size > 1
+        box.stack.clear()
+        box.subscribers.clear()
+        box.onTitleChanged = null
+        box.isTitleAllowedNow = { false }
+        observers = if (hadCanPop) box.canPopObservers.toList() else emptyList()
+        if (box.canPopObservers.isEmpty()) byStore.remove(store)
+      }
+    }
+    if (!store.isClosed) {
+      store.setState("_aether_loc_epoch", nextEpoch.getAndIncrement().toString())
+    }
+    for (obs in observers) obs(false)
+  }
+}

@@ -801,8 +801,12 @@ func untrustedRouteDenial(
 func pluginCallName(_ request: ClientPluginCall.OneOf_Request) -> String {
   switch request {
   case .routerPush: return "router.push"
+  case .routerReplace: return "router.replace"
   case .routerPop: return "router.pop"
   case .routerReload: return "router.reload"
+  case .routerUpdateLocation: return "router.updateLocation"
+  case .routerLocationSubscribe: return "router.locationSubscribe"
+  case .routerLocationUnsubscribe: return "router.locationUnsubscribe"
   case .systemRefresh: return "system.refresh"
   case .openURL: return "open_url.open"
   case .camera: return "camera"
@@ -1004,7 +1008,27 @@ public func dispatchNativePluginCall(
     route(cmd)
     resolve(success: true, ["status": "ok"])
 
+  case .routerReplace(let req):
+    if !trust.allowsScheme(of: req.path) {
+      logger.error("[Security] Navigation scheme not in allowlist for router.replace")
+      reject("SecurityError: Unsafe navigation scheme")
+      return
+    }
+    var np = ClientNavigateParams()
+    np.screenID = req.path
+    np.replace = true
+    np.transition = req.transition
+    var cmd = ClientCommand()
+    cmd.type = .navigate
+    cmd.navigateParams = np
+    route(cmd)
+    resolve(success: true, ["status": "ok"])
+
   case .routerPop:
+    if RouterLocationRegistry.shared.pop(for: store) {
+      resolve(success: true, ["status": "ok"])
+      return
+    }
     var np = ClientNavigateParams()
     np.historyDelta = -1
     var cmd = ClientCommand()
@@ -1012,6 +1036,77 @@ public func dispatchNativePluginCall(
     cmd.navigateParams = np
     route(cmd)
     resolve(success: true, ["status": "ok"])
+
+  case .routerUpdateLocation(let req):
+    let seedRoute: String
+    if !trust.currentRoute.isEmpty {
+      seedRoute = trust.currentRoute
+    } else if let seeded = store.getState(key: "_aether_loc_route"), !seeded.isEmpty {
+      seedRoute = seeded
+    } else {
+      seedRoute = store.getState(key: "sys.active_route") ?? ""
+    }
+    let rawTitle = ViewportRegistry.shared.viewportState(for: store)?.getTitle() ?? ""
+    let initialTitle: String? = rawTitle.isEmpty ? nil : rawTitle
+    let allowTitle = trust.isTrusted && !McpAppGuestRegistry.shared.isGuest(store)
+    let titleCallback: (@Sendable (String) -> Void)?
+    if allowTitle, let navListener = context.navigationListener {
+      titleCallback = { [weak navListener] nextTitle in
+        DispatchQueue.main.async {
+          navListener?.onTitleChanged(title: nextTitle)
+        }
+      }
+    } else {
+      titleCallback = nil
+    }
+    let isTitleAllowedNow: (@Sendable () -> Bool)? = allowTitle
+      ? { @Sendable [weak store] in
+        guard let store else { return false }
+        return RouteTrustRegistry.shared.trust(for: store).isTrusted
+          && !McpAppGuestRegistry.shared.isGuest(store)
+      }
+      : nil
+    _ = RouterLocationRegistry.shared.update(
+      for: store,
+      seedRoute: seedRoute,
+      initialTitle: initialTitle,
+      search: req.search,
+      hash: req.hash,
+      stateJson: req.stateJson,
+      hasTitle: req.hasTitle,
+      title: req.title,
+      replace: req.replace,
+      allowTitle: allowTitle,
+      isTitleAllowedNow: isTitleAllowedNow,
+      onTitleChanged: titleCallback)
+
+  case .routerLocationSubscribe(let req):
+    let subId = req.subscriptionID
+    guard !subId.isEmpty, !callbackId.isEmpty else { return }
+    let ns = context.namespace
+    RouterLocationRegistry.shared.subscribe(for: store, subscriptionId: subId) {
+      [weak store, weak engine = context.engine, weak nav = context.navigationListener,
+       weak cache = context.layoutCache, weak sched = context.scheduler] envelope in
+      guard let store, let engine else { return }
+      let liveTrust = RouteTrustRegistry.shared.trust(for: store)
+      let next = PluginCallContext(
+        engine: engine,
+        trust: liveTrust,
+        stateStore: store,
+        navigationListener: nav,
+        layoutCache: cache,
+        namespace: ns,
+        scheduler: sched,
+        chainDepth: 0)
+      let res = ClientPluginResult(
+        callbackID: callbackId, payload: .http(status: 200, body: envelope, headers: [:]))
+      resolvePluginResult(next, res)
+    }
+
+  case .routerLocationUnsubscribe(let req):
+    if !req.subscriptionID.isEmpty {
+      RouterLocationRegistry.shared.unsubscribe(for: store, subscriptionId: req.subscriptionID)
+    }
 
   case .routerReload:
     // Parity with Android (AetherHost.kt): reload the current route on the
@@ -1672,6 +1767,31 @@ private func legacyPluginRequest(
         req.transition = screenTransitionFromToken(token)
       }
       return .request(.routerPush(req))
+    case "replace":
+      var req = ClientPluginCall.RouterReplaceRequest()
+      req.path = params["path"] as? String ?? ""
+      if let token = params["transition"] as? String, !token.isEmpty {
+        req.transition = screenTransitionFromToken(token)
+      }
+      return .request(.routerReplace(req))
+    case "updateLocation":
+      if params["pathname"] != nil { return unsupportedMethod }
+      var req = ClientPluginCall.RouterUpdateLocationRequest()
+      req.search = params["search"] as? String ?? ""
+      req.hash = params["hash"] as? String ?? ""
+      req.stateJson = params["stateJson"] as? String ?? "null"
+      req.hasTitle = (params["hasTitle"] as? Bool) == true
+      req.title = params["title"] as? String ?? ""
+      req.replace = (params["replace"] as? Bool) == true
+      return .request(.routerUpdateLocation(req))
+    case "locationSubscribe":
+      var req = ClientPluginCall.RouterLocationSubscribeRequest()
+      req.subscriptionID = params["subscriptionId"] as? String ?? ""
+      return .request(.routerLocationSubscribe(req))
+    case "locationUnsubscribe":
+      var req = ClientPluginCall.RouterLocationUnsubscribeRequest()
+      req.subscriptionID = params["subscriptionId"] as? String ?? ""
+      return .request(.routerLocationUnsubscribe(req))
     case "pop":
       return .request(.routerPop)
     case "reload":
@@ -2048,5 +2168,266 @@ public final class SseSubscriptionRegistry: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return entries.object(forKey: store)?.clients.count ?? 0
+  }
+}
+
+public struct RouterLocationEntry: Hashable, Sendable {
+  public let pathname: String
+  public let search: String
+  public let hash: String
+  public let stateJson: String
+  public let hasTitle: Bool
+  public let title: String
+  public let allowTitle: Bool
+}
+
+/// Per-route in-memory same-route `Aether.router` location stack and pop listeners, keyed by
+/// owning `StateStore`. Cleared on route swap and `RouteTrustRegistry.unregister`.
+public final class RouterLocationRegistry: @unchecked Sendable {
+  public static let shared = RouterLocationRegistry()
+  public static let didChangeNotification = Notification.Name("AetherRouterLocationDidChange")
+
+  private static let maxStackDepth = 200
+  private static let maxPathnameBytes = 16 * 1024
+  private static let maxSearchBytes = 64 * 1024
+  private static let maxHashBytes = 64 * 1024
+  private static let maxStateBytes = 256 * 1024
+  private static let maxTitleBytes = 4 * 1024
+
+  private final class StoreBox {
+    var stack: [RouterLocationEntry] = []
+    var subscribers: [String: @Sendable (String) -> Void] = [:]
+    var onTitleChanged: (@Sendable (String) -> Void)?
+    var isTitleAllowedNow: @Sendable () -> Bool = { false }
+  }
+
+  private let lock = NSLock()
+  private let entries = NSMapTable<StateStore, StoreBox>.weakToStrongObjects()
+  private var epochCounter: UInt64 = 0
+
+  private static func truncateUtf8(_ value: String, maxBytes: Int) -> String {
+    let bytes = Array(value.utf8)
+    guard bytes.count > maxBytes else { return value }
+    var end = maxBytes
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 { end -= 1 }
+    return String(decoding: bytes[..<end], as: UTF8.self)
+  }
+
+  private static func parseRoute(_ raw: String) -> (String, String, String) {
+    let beforeHash: Substring
+    let hash: String
+    if let hIdx = raw.firstIndex(of: "#") {
+      beforeHash = raw[..<hIdx]
+      let next = raw.index(after: hIdx)
+      hash = next < raw.endIndex ? truncateUtf8(String(raw[hIdx...]), maxBytes: maxHashBytes) : ""
+    } else {
+      beforeHash = raw[...]
+      hash = ""
+    }
+    if let qIdx = beforeHash.firstIndex(of: "?") {
+      let pathname = truncateUtf8(String(beforeHash[..<qIdx]), maxBytes: maxPathnameBytes)
+      let next = beforeHash.index(after: qIdx)
+      let search =
+        next < beforeHash.endIndex
+        ? truncateUtf8(String(beforeHash[qIdx...]), maxBytes: maxSearchBytes)
+        : ""
+      return (pathname, search, hash)
+    }
+    return (truncateUtf8(String(beforeHash), maxBytes: maxPathnameBytes), "", hash)
+  }
+
+  public func seedRoute(_ route: String, for store: StateStore) {
+    guard !route.isEmpty else { return }
+    store.setState(key: "_aether_loc_route", value: route)
+  }
+
+  private static func postDidChange() {
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    }
+  }
+
+  @discardableResult
+  public func update(
+    for store: StateStore,
+    seedRoute: String,
+    initialTitle: String? = nil,
+    search: String,
+    hash: String,
+    stateJson: String,
+    hasTitle: Bool,
+    title: String,
+    replace: Bool,
+    allowTitle: Bool = false,
+    isTitleAllowedNow: (@Sendable () -> Bool)? = nil,
+    onTitleChanged: (@Sendable (String) -> Void)? = nil
+  ) -> Bool {
+    let normSearch = search == "?" ? "" : search
+    let normHash = hash == "#" ? "" : hash
+    let normState = stateJson.isEmpty ? "null" : stateJson
+    let effHasTitle = allowTitle && hasTitle
+    let effTitle = effHasTitle ? title : ""
+    guard
+      (normSearch.isEmpty || normSearch.hasPrefix("?")),
+      (normHash.isEmpty || normHash.hasPrefix("#")),
+      normSearch.utf8.count <= Self.maxSearchBytes,
+      normHash.utf8.count <= Self.maxHashBytes,
+      normState.utf8.count <= Self.maxStateBytes,
+      (!effHasTitle || effTitle.utf8.count <= Self.maxTitleBytes)
+    else {
+      return false
+    }
+    var canPopChanged = false
+    var titleToApply: String? = nil
+    lock.lock()
+    let box: StoreBox
+    if let existing = entries.object(forKey: store) {
+      box = existing
+    } else {
+      let created = StoreBox()
+      entries.setObject(created, forKey: store)
+      box = created
+    }
+    if allowTitle {
+      if let cb = onTitleChanged { box.onTitleChanged = cb }
+      if let check = isTitleAllowedNow { box.isTitleAllowedNow = check }
+    }
+    if box.stack.isEmpty {
+      let (p, s, h) = Self.parseRoute(seedRoute)
+      let initHasTitle = allowTitle && initialTitle != nil
+      box.stack.append(
+        RouterLocationEntry(
+          pathname: p,
+          search: s,
+          hash: h,
+          stateJson: "null",
+          hasTitle: initHasTitle,
+          title: initHasTitle ? (initialTitle ?? "") : "",
+          allowTitle: initHasTitle))
+    }
+    let wasCanPop = box.stack.count > 1
+    let top = box.stack[box.stack.count - 1]
+    if !replace && top.search == normSearch && top.hash == normHash && top.stateJson == normState {
+      lock.unlock()
+      return true
+    }
+    let inheritTitle = allowTitle && !effHasTitle && top.allowTitle && top.hasTitle
+    let entry = RouterLocationEntry(
+      pathname: top.pathname,
+      search: normSearch,
+      hash: normHash,
+      stateJson: normState,
+      hasTitle: effHasTitle || inheritTitle,
+      title: effHasTitle ? effTitle : (inheritTitle ? top.title : ""),
+      allowTitle: effHasTitle || inheritTitle)
+    if replace {
+      box.stack[box.stack.count - 1] = entry
+    } else {
+      if box.stack.count >= Self.maxStackDepth {
+        box.stack.removeFirst()
+      }
+      box.stack.append(entry)
+    }
+    canPopChanged = (box.stack.count > 1) != wasCanPop
+    if effHasTitle && onTitleChanged != nil && (!top.hasTitle || top.title != effTitle) {
+      titleToApply = effTitle
+    }
+    lock.unlock()
+    if let t = titleToApply { onTitleChanged?(t) }
+    if canPopChanged { Self.postDidChange() }
+    return true
+  }
+
+  @discardableResult
+  public func pop(for store: StateStore) -> Bool {
+    lock.lock()
+    guard let box = entries.object(forKey: store), box.stack.count > 1 else {
+      lock.unlock()
+      return false
+    }
+    let popped = box.stack.removeLast()
+    let prev = box.stack[box.stack.count - 1]
+    let depth = box.stack.count
+    let canPopChanged = depth <= 1
+    let subs = Array(box.subscribers.values)
+    let titleCb = box.onTitleChanged
+    let checkAllowed = box.isTitleAllowedNow
+    let restoredTitle: String? =
+      (prev.allowTitle && prev.hasTitle && (!popped.hasTitle || prev.title != popped.title))
+      ? prev.title : nil
+    lock.unlock()
+    if let t = restoredTitle, checkAllowed() { titleCb?(t) }
+    if canPopChanged { Self.postDidChange() }
+    let envelope = jsonObjectLiteral([
+      "kind": "pop",
+      "pathname": prev.pathname,
+      "search": prev.search,
+      "hash": prev.hash,
+      "stateJson": prev.stateJson,
+      "hasTitle": prev.hasTitle && prev.allowTitle,
+      "title": prev.allowTitle ? prev.title : "",
+      "source": "pop",
+      "depth": depth,
+    ])
+    for sub in subs {
+      sub(envelope)
+    }
+    return true
+  }
+
+  public func canPop(for store: StateStore) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return (entries.object(forKey: store)?.stack.count ?? 0) > 1
+  }
+
+  public func depth(for store: StateStore) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries.object(forKey: store)?.stack.count ?? 0
+  }
+
+  public func current(for store: StateStore) -> RouterLocationEntry? {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries.object(forKey: store)?.stack.last
+  }
+
+  public func subscribe(
+    for store: StateStore, subscriptionId: String, callback: @escaping @Sendable (String) -> Void
+  ) {
+    lock.lock()
+    let box: StoreBox
+    if let existing = entries.object(forKey: store) {
+      box = existing
+    } else {
+      let created = StoreBox()
+      entries.setObject(created, forKey: store)
+      box = created
+    }
+    box.subscribers[subscriptionId] = callback
+    lock.unlock()
+  }
+
+  public func unsubscribe(for store: StateStore, subscriptionId: String) {
+    lock.lock()
+    if let box = entries.object(forKey: store) {
+      box.subscribers.removeValue(forKey: subscriptionId)
+      if box.stack.count <= 1 && box.subscribers.isEmpty {
+        entries.removeObject(forKey: store)
+      }
+    }
+    lock.unlock()
+  }
+
+  public func clear(for store: StateStore) {
+    lock.lock()
+    let hadCanPop = (entries.object(forKey: store)?.stack.count ?? 0) > 1
+    entries.removeObject(forKey: store)
+    epochCounter &+= 1
+    let ep = epochCounter
+    lock.unlock()
+    store.setState(key: "_aether_loc_epoch", value: String(ep))
+    if hadCanPop { Self.postDidChange() }
   }
 }

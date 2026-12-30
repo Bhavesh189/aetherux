@@ -38,6 +38,8 @@ pub(crate) fn plugin_allowed(allowed_rpc: &[String], plugin: &str, method: &str)
     if ALWAYS_ALLOWED_PLUGINS.contains(&plugin)
         || (plugin == "sse" && method == "unsubscribe")
         || (plugin == "http" && method == "abort")
+        || (plugin == "router"
+            && matches!(method, "updateLocation" | "locationSubscribe" | "locationUnsubscribe"))
     {
         return true;
     }
@@ -54,8 +56,12 @@ pub fn plugin_call_capability(call: &PluginCall) -> (&'static str, &'static str)
     use crate::layout_proto::plugin_call::RequestOneof;
     match call.request() {
         RequestOneof::RouterPush(_) => ("router", "push"),
+        RequestOneof::RouterReplace(_) => ("router", "replace"),
         RequestOneof::RouterPop(_) => ("router", "pop"),
         RequestOneof::RouterReload(_) => ("router", "reload"),
+        RequestOneof::RouterUpdateLocation(_) => ("router", "updateLocation"),
+        RequestOneof::RouterLocationSubscribe(_) => ("router", "locationSubscribe"),
+        RequestOneof::RouterLocationUnsubscribe(_) => ("router", "locationUnsubscribe"),
         RequestOneof::SystemRefresh(_) => ("system", "refresh"),
         RequestOneof::OpenUrl(_) => ("open_url", "open"),
         RequestOneof::Camera(cam) => match cam.action() {
@@ -352,6 +358,112 @@ pub(crate) fn build_plugin_call(
             req.set_transition(screen_transition_from_token(&transition_str));
             call.set_router_push(req);
         }
+        ("router", "replace") => {
+            let path = obj_string(params_obj, "path", context)?.unwrap_or_default();
+            let transition_str = obj_string(params_obj, "transition", context)?.unwrap_or_default();
+            extra_bytes += path.len() + transition_str.len();
+            let mut req = crate::layout_proto::RouterReplaceRequest::new();
+            req.set_path(path);
+            req.set_transition(screen_transition_from_token(&transition_str));
+            call.set_router_replace(req);
+        }
+        ("router", "updateLocation") => {
+            if let Some(obj) = params_obj {
+                let pval = obj.get(JsString::from("pathname"), context)?;
+                if !pval.is_undefined() {
+                    return Err(JsNativeError::typ()
+                        .with_message("SecurityError: same-route location update cannot change pathname")
+                        .into());
+                }
+            }
+            let search = obj_string(params_obj, "search", context)?.unwrap_or_default();
+            let hash = obj_string(params_obj, "hash", context)?.unwrap_or_default();
+            let raw_state = obj_string(params_obj, "stateJson", context)?.unwrap_or_default();
+            let state_json = if raw_state.is_empty() { "null".to_string() } else { raw_state };
+            let has_title = obj_bool(params_obj, "hasTitle", context)?.unwrap_or(false);
+            let title = if has_title {
+                obj_string(params_obj, "title", context)?.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let replace = obj_bool(params_obj, "replace", context)?.unwrap_or(false);
+            if (!search.is_empty() && !search.starts_with('?'))
+                || (!hash.is_empty() && !hash.starts_with('#'))
+            {
+                return Err(JsNativeError::typ()
+                    .with_message("Invalid search or hash in router.updateLocation")
+                    .into());
+            }
+            if search.len() > SECURITY_MAX_LOCATION_SEARCH_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Location search exceeds maximum size ({SECURITY_MAX_LOCATION_SEARCH_BYTES} bytes)"
+                    ))
+                    .into());
+            }
+            if hash.len() > SECURITY_MAX_LOCATION_HASH_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Location hash exceeds maximum size ({SECURITY_MAX_LOCATION_HASH_BYTES} bytes)"
+                    ))
+                    .into());
+            }
+            if state_json.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Location state exceeds maximum size ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                    ))
+                    .into());
+            }
+            if serde_json::from_str::<serde_json::Value>(&state_json).is_err() {
+                return Err(JsNativeError::typ()
+                    .with_message("Location stateJson must be valid JSON")
+                    .into());
+            }
+            if title.len() > SECURITY_MAX_LOCATION_TITLE_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Location title exceeds maximum size ({SECURITY_MAX_LOCATION_TITLE_BYTES} bytes)"
+                    ))
+                    .into());
+            }
+            extra_bytes += search.len() + hash.len() + state_json.len() + title.len();
+            let mut req = crate::layout_proto::RouterUpdateLocationRequest::new();
+            req.set_search(search);
+            req.set_hash(hash);
+            req.set_state_json(state_json);
+            req.set_update_title(has_title);
+            req.set_title(title);
+            req.set_replace(replace);
+            call.set_router_update_location(req);
+        }
+        ("router", "locationSubscribe") => {
+            let subscription_id =
+                obj_string(params_obj, "subscriptionId", context)?.unwrap_or_default();
+            if subscription_id.is_empty()
+                || subscription_id.len() > SECURITY_MAX_LOCATION_SUBSCRIPTION_ID_BYTES
+                || !callback_id.starts_with("rloc_")
+            {
+                return Ok(None);
+            }
+            extra_bytes += subscription_id.len();
+            let mut req = crate::layout_proto::RouterLocationSubscribeRequest::new();
+            req.set_subscription_id(subscription_id);
+            call.set_router_location_subscribe(req);
+        }
+        ("router", "locationUnsubscribe") => {
+            let subscription_id =
+                obj_string(params_obj, "subscriptionId", context)?.unwrap_or_default();
+            if subscription_id.is_empty()
+                || subscription_id.len() > SECURITY_MAX_LOCATION_SUBSCRIPTION_ID_BYTES
+            {
+                return Ok(None);
+            }
+            extra_bytes += subscription_id.len();
+            let mut req = crate::layout_proto::RouterLocationUnsubscribeRequest::new();
+            req.set_subscription_id(subscription_id);
+            call.set_router_location_unsubscribe(req);
+        }
         ("router", "pop") => {
             call.set_router_pop(crate::layout_proto::RouterPopRequest::new());
         }
@@ -455,10 +567,10 @@ pub(crate) fn build_plugin_call(
                 }
                 Ok(n.floor().clamp(1.0, max_val as f64) as u32)
             };
-            if callback_id.starts_with("sse_") {
+            if callback_id.starts_with("sse_") || callback_id.starts_with("rloc_") {
                 reject_blocked_callback(
                     callback_id,
-                    "SecurityError: fetch callbackId may not use reserved 'sse_' prefix",
+                    "SecurityError: fetch callbackId may not use reserved 'sse_' or 'rloc_' prefix",
                     context,
                 );
                 return Ok(None);
@@ -852,6 +964,376 @@ pub(crate) fn build_plugin_call(
 static NEXT_MCP_GUEST_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "boa_scripting")]
+fn write_canonical_json_value(
+    val: &serde_json::Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), &'static str> {
+    if depth > SECURITY_SCRIPT_MAX_RECURSION_DEPTH {
+        return Err("Location state exceeds maximum recursion depth");
+    }
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            out.push_str(&n.to_string());
+        }
+        serde_json::Value::String(s) => {
+            let enc = serde_json::to_string(s).map_err(|_| "Location state is not valid JSON")?;
+            out.push_str(&enc);
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_value(item, out, depth + 1)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let enc_k =
+                    serde_json::to_string(k).map_err(|_| "Location state key is not valid JSON")?;
+                out.push_str(&enc_k);
+                out.push(':');
+                write_canonical_json_value(v, out, depth + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    if out.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+        return Err("Location state exceeds maximum size");
+    }
+    Ok(())
+}
+
+/// Serializes a JS value directly into canonically key-sorted UTF-8 JSON bounded by
+/// `SECURITY_SCRIPT_MAX_VALUE_BYTES` and `SECURITY_SCRIPT_MAX_RECURSION_DEPTH`.
+///
+/// Tracks ancestor `JsObject` identity *before* invoking `toJSON()` (matching Web
+/// `router_location.ts` and `sandbox_runner.ts`), so both `{ toJSON() { return x; } }` and
+/// `{ toJSON() { return { self: x }; } }` throw `TypeError: Converting circular structure to JSON`
+/// instead of overflowing the worker stack inside Boa's `JSON.stringify`. Running in Rust also
+/// avoids Boa's 10,000-iteration loop cap on valid `< 256 KiB` objects with `> 10,000` keys.
+// Stay comfortably below `SECURITY_SCRIPT_MAX_NATIVE_WORK_UNITS` (1_000_000) so pathological
+// key blocks reject with a catchable `RangeError` before tripping the script-wide work budget.
+#[cfg(feature = "boa_scripting")]
+const MAX_CANONICAL_JSON_SCANNED_KEY_BYTES: usize = 2 * SECURITY_SCRIPT_MAX_VALUE_BYTES;
+
+#[cfg(feature = "boa_scripting")]
+fn write_canonical_js_value(
+    val: &JsValue,
+    out: &mut String,
+    seen: &mut Vec<JsObject>,
+    scanned_key_bytes: &mut usize,
+    depth: usize,
+    context: &mut Context,
+) -> JsResult<bool> {
+    if depth > SECURITY_SCRIPT_MAX_RECURSION_DEPTH {
+        return Err(JsNativeError::range()
+            .with_message("Location state exceeds maximum recursion depth")
+            .into());
+    }
+    if val.is_undefined() || val.is_symbol() {
+        return Ok(false);
+    }
+    if val.is_null() {
+        out.push_str("null");
+    } else if val.is_bigint() {
+        return Err(JsNativeError::typ()
+            .with_message("Do not know how to serialize a BigInt")
+            .into());
+    } else if let Some(b) = val.as_boolean() {
+        out.push_str(if b { "true" } else { "false" });
+    } else if let Some(i) = val.as_i32() {
+        out.push_str(&i.to_string());
+    } else if let Some(n) = val.as_number() {
+        if n.is_finite() {
+            if n == 0.0 {
+                out.push('0');
+            } else {
+                out.push_str(&val.to_string(context)?.to_std_string_escaped());
+            }
+        } else {
+            out.push_str("null");
+        }
+    } else if let Some(s) = val.as_string() {
+        // O(1) UTF-16 length fast-reject before allocating a UTF-8 copy (every UTF-16 code unit
+        // produces at least one UTF-8/JSON byte).
+        if s.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES
+            || out.len().saturating_add(s.len()) > SECURITY_SCRIPT_MAX_VALUE_BYTES
+        {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "Location state exceeds maximum size ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                ))
+                .into());
+        }
+        let raw = s.to_std_string_escaped();
+        if raw.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES
+            || out.len().saturating_add(raw.len()) > SECURITY_SCRIPT_MAX_VALUE_BYTES
+        {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "Location state exceeds maximum size ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                ))
+                .into());
+        }
+        let enc = serde_json::to_string(&raw)
+            .map_err(|_| JsNativeError::typ().with_message("Location state is not valid JSON"))?;
+        out.push_str(&enc);
+    } else if let Some(obj) = val.as_object() {
+        if let Some(view) = boa_native_view::extract_native_view(&obj) {
+            write_canonical_json_value(&view.to_json_value(), out, depth)
+                .map_err(|msg| JsNativeError::range().with_message(msg))?;
+        } else if obj.is_callable() {
+            return Ok(false);
+        } else {
+            if seen.iter().any(|o| JsObject::equals(o, &obj)) {
+                return Err(JsNativeError::typ()
+                    .with_message("Converting circular structure to JSON")
+                    .into());
+            }
+            seen.push(obj.clone());
+            let step = (|| -> JsResult<bool> {
+                let to_json = obj.get(JsString::from("toJSON"), context)?;
+                if let Some(to_json_fn) = to_json.as_object().filter(|f| f.is_callable()) {
+                    let replaced = to_json_fn.call(val, &[], context)?;
+                    return write_canonical_js_value(
+                        &replaced,
+                        out,
+                        seen,
+                        scanned_key_bytes,
+                        depth + 1,
+                        context,
+                    );
+                }
+                if obj.is_array() {
+                    let len_f = obj
+                        .get(JsString::from("length"), context)?
+                        .to_number(context)
+                        .unwrap_or(0.0);
+                    let len = if len_f.is_finite() && len_f > 0.0 { len_f as usize } else { 0 };
+                    if len > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Location state exceeds maximum size \
+                                 ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                            ))
+                            .into());
+                    }
+                    check_script_budget("native_canonical_json_array", (len as u64).max(1))?;
+                    out.push('[');
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let elem = obj.get(i, context)?;
+                        if !write_canonical_js_value(
+                            &elem,
+                            out,
+                            seen,
+                            scanned_key_bytes,
+                            depth + 1,
+                            context,
+                        )? {
+                            out.push_str("null");
+                        }
+                        if out.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                            return Err(JsNativeError::range()
+                                .with_message(format!(
+                                    "Location state exceeds maximum size \
+                                     ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                                ))
+                                .into());
+                        }
+                    }
+                    out.push(']');
+                    return Ok(true);
+                }
+                let keys_val = boa_engine::builtins::object::OrdinaryObject::keys(
+                    &JsValue::undefined(),
+                    &[val.clone()],
+                    context,
+                )?;
+                let mut keys: Vec<String> = Vec::new();
+                if let Some(keys_arr) = keys_val.as_object() {
+                    let klen_f = keys_arr
+                        .get(JsString::from("length"), context)?
+                        .to_number(context)
+                        .unwrap_or(0.0);
+                    let klen =
+                        if klen_f.is_finite() && klen_f > 0.0 { klen_f as usize } else { 0 };
+                    if klen > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Location state exceeds maximum size \
+                                 ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                            ))
+                            .into());
+                    }
+                    check_script_budget("native_canonical_json_object", (klen as u64).max(1))?;
+                    keys.reserve(klen.min(4096));
+                    for i in 0..klen {
+                        let kv = keys_arr.get(i, context)?;
+                        let ks = kv.to_string(context)?;
+                        // Fast-reject before converting to UTF-8 and cap cumulative scanned key
+                        // bytes so objects with many large `undefined`-valued keys cannot OOM.
+                        if ks.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES
+                            || scanned_key_bytes.saturating_add(ks.len())
+                                > MAX_CANONICAL_JSON_SCANNED_KEY_BYTES
+                        {
+                            return Err(JsNativeError::range()
+                                .with_message(format!(
+                                    "Location state exceeds maximum size \
+                                     ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                                ))
+                                .into());
+                        }
+                        let k = ks.to_std_string_escaped();
+                        let charged = k.len().max(1);
+                        *scanned_key_bytes = scanned_key_bytes.saturating_add(charged);
+                        if k.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES
+                            || *scanned_key_bytes > MAX_CANONICAL_JSON_SCANNED_KEY_BYTES
+                        {
+                            return Err(JsNativeError::range()
+                                .with_message(format!(
+                                    "Location state exceeds maximum size \
+                                     ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                                ))
+                                .into());
+                        }
+                        check_script_budget("native_canonical_json_key", charged as u64)?;
+                        keys.push(k);
+                    }
+                }
+                keys.sort_unstable();
+                out.push('{');
+                let mut written = false;
+                for k in keys {
+                    let pv = obj.get(JsString::from(k.as_str()), context)?;
+                    let checkpoint = out.len();
+                    if written {
+                        out.push(',');
+                    }
+                    let enc_k = serde_json::to_string(&k).map_err(|_| {
+                        JsNativeError::typ().with_message("Location state key is not valid JSON")
+                    })?;
+                    out.push_str(&enc_k);
+                    out.push(':');
+                    if out.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Location state exceeds maximum size \
+                                 ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                            ))
+                            .into());
+                    }
+                    if write_canonical_js_value(
+                        &pv,
+                        out,
+                        seen,
+                        scanned_key_bytes,
+                        depth + 1,
+                        context,
+                    )? {
+                        written = true;
+                        if out.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+                            return Err(JsNativeError::range()
+                                .with_message(format!(
+                                    "Location state exceeds maximum size \
+                                     ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+                                ))
+                                .into());
+                        }
+                    } else {
+                        out.truncate(checkpoint);
+                    }
+                }
+                out.push('}');
+                Ok(true)
+            })();
+            seen.pop();
+            if !step? {
+                return Ok(false);
+            }
+        }
+    } else {
+        return Ok(false);
+    }
+    if out.len() > SECURITY_SCRIPT_MAX_VALUE_BYTES {
+        return Err(JsNativeError::range()
+            .with_message(format!(
+                "Location state exceeds maximum size ({SECURITY_SCRIPT_MAX_VALUE_BYTES} bytes)"
+            ))
+            .into());
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "boa_scripting")]
+pub(crate) fn native_canonical_json(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let val = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let mut out = String::new();
+    let mut seen = Vec::new();
+    let mut scanned_key_bytes = 0usize;
+    if !write_canonical_js_value(&val, &mut out, &mut seen, &mut scanned_key_bytes, 0, context)? {
+        return Ok(JsValue::undefined());
+    }
+    Ok(JsValue::from(JsString::from(out)))
+}
+
+/// Returns the active `StateStore`'s monotonic identity, location epoch, and initial route URL
+/// for `__aether_router_loc__` without mutating `touched_state` or exposing `sys.*` directly.
+#[cfg(feature = "boa_scripting")]
+pub(crate) fn native_router_loc_context(
+    _this: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (store_id, epoch, route, active_route) = CURRENT_STATE.with(|cell| {
+        if let Some(ref state) = *cell.borrow() {
+            let sid = state.state_store.store_id.to_string();
+            let base_epoch =
+                state.state_store.location_epoch.load(std::sync::atomic::Ordering::Relaxed);
+            let native_epoch =
+                state.state_store.get_state("_aether_loc_epoch".to_string()).unwrap_or_default();
+            let ep = format!("{base_epoch}:{native_epoch}");
+            let active =
+                state.state_store.get_state("sys.active_route".to_string()).unwrap_or_default();
+            let r = state
+                .state_store
+                .get_state("_aether_loc_route".to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| active.clone());
+            (sid, ep, r, active)
+        } else {
+            ("0".to_string(), "0:".to_string(), String::new(), String::new())
+        }
+    });
+    let attr = Attribute::READONLY | Attribute::ENUMERABLE;
+    let obj = ObjectInitializer::new(context)
+        .property(JsString::from("storeId"), JsString::from(store_id), attr)
+        .property(JsString::from("epoch"), JsString::from(epoch), attr)
+        .property(JsString::from("route"), JsString::from(route), attr)
+        .property(JsString::from("activeRoute"), JsString::from(active_route), attr)
+        .build();
+    Ok(obj.into())
+}
+
+#[cfg(feature = "boa_scripting")]
 fn reject_blocked_callback(callback_id: &str, message: &str, context: &mut Context) {
     if callback_id.is_empty() {
         return;
@@ -945,6 +1427,22 @@ pub(crate) fn native_enqueue_plugin(
     let plugin = arg_string(args, 0, context)?.unwrap_or_default();
     let method = arg_string(args, 1, context)?.unwrap_or_default();
     let callback_id = arg_string(args, 2, context)?.unwrap_or_default();
+    if callback_id.starts_with("rloc_") && !(plugin == "router" && method == "locationSubscribe") {
+        reject_blocked_callback(
+            &callback_id,
+            "SecurityError: callbackId may not use reserved 'rloc_' prefix",
+            context,
+        );
+        return Ok(JsValue::undefined());
+    }
+    if callback_id.starts_with("sse_") && !(plugin == "sse" && method == "subscribe") {
+        reject_blocked_callback(
+            &callback_id,
+            "SecurityError: callbackId may not use reserved 'sse_' prefix",
+            context,
+        );
+        return Ok(JsValue::undefined());
+    }
     let params_obj = args.get(3).and_then(|v| v.as_object());
     let fetch_url = if plugin == "http" && method == "fetch" {
         Some(obj_string(params_obj.as_ref(), "url", context)?.unwrap_or_default())

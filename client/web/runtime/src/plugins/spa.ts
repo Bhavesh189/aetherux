@@ -1387,6 +1387,7 @@ async function navigateInternal(
             rawTotalBytes: (data as any)?.rawTotalBytes || 0,
             cacheTier: cacheTier || (isCacheHit ? 'Client Memory' : undefined),
             isCacheHit: Boolean(isCacheHit),
+            isPopState: Boolean(options?.isPopState),
           },
         }),
       );
@@ -1398,6 +1399,7 @@ async function navigateInternal(
         if (replace) window.history.replaceState(stateObj, '', finalUrl);
         else window.history.pushState(stateObj, '', finalUrl);
       } catch (_) {}
+      (window as any).__ae_loc_sync?.();
     }
   }
 
@@ -2051,6 +2053,7 @@ if (typeof window !== 'undefined') {
     }
 
     window.addEventListener('popstate', (e: PopStateEvent) => {
+      const isSameLoc = Boolean((window as any).__ae_loc_is_same_route?.(e));
       const routerEl = document.querySelector<HTMLElement>(
         `[${AE.ATTR_ROUTER}]`,
       );
@@ -2060,12 +2063,16 @@ if (typeof window !== 'undefined') {
           routerEl.getAttribute(AE.ATTR_INITIAL) ||
           '/home';
         if (
-          e.state?.inPageRoute ||
+          (e.state?.inPageRoute && !e.state?.__aetherLoc) ||
           routerEl.getAttribute(AE.ATTR_ACTIVE) !== subroute
         ) {
           switchInPageRoute(subroute, true, true);
           return;
         }
+      }
+
+      if (isSameLoc) {
+        return;
       }
 
       const targetRoute =

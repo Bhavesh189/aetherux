@@ -279,6 +279,7 @@ fun AetherHost(
         Log.e("Lifecycle teardown on dispose failed", e)
       }
       ScreenTimers.cancelAll(stateStore)
+      RouterLocationRegistry.clear(stateStore)
       router.destroy()
       viewportState.destroyEngine()
     }
@@ -316,6 +317,7 @@ fun AetherHost(
       }
       // Its timers end with it (STATE_SEMANTICS.md §11.2).
       ScreenTimers.cancelAll(stateStore)
+      RouterLocationRegistry.clear(stateStore)
       // 1. Apply layout Flatbuffer/Protobuf bytes inside Rust core. A routed screen's state
       // replaces what the store held: the layout's `initial_state` plus the state that arrives with
       // it, nothing left over from an earlier screen or visit.
@@ -332,6 +334,10 @@ fun AetherHost(
           viewportState.restoreRouteTrust(trust)
         }
         stateStore.setRouteTrusted(viewportState.isTrusted)
+        RouterLocationRegistry.seedRoute(
+          stateStore,
+          trust?.route?.takeIf { it.isNotEmpty() } ?: viewportState.currentRoute,
+        )
         // The new generation reaches Compose only after step 2a: the first frame of the new tree
         // shows its derived state and what its lifecycle scopes' mount actions wrote, never the
         // bare initial state (STATE_SEMANTICS.md §11.1).
@@ -1220,7 +1226,23 @@ fun AetherHost(
   // takes script compilation and evaluation off the most latency-visible
   // gesture on the platform. Still hopped onto jsDispatcher, because the Router
   // is owned by the engine and stays thread-confined.
-  BackHandler(enabled = navigationStack.size > 1) {
+  val canPopLocation =
+    remember(stateStore) {
+      androidx.compose.runtime.mutableStateOf(RouterLocationRegistry.canPop(stateStore))
+    }
+  androidx.compose.runtime.DisposableEffect(stateStore) {
+    val initialRoute = viewportState.currentRoute
+    if (initialRoute.isNotEmpty()) {
+      RouterLocationRegistry.seedRoute(stateStore, initialRoute)
+    }
+    val unsubscribe =
+      RouterLocationRegistry.observeCanPop(stateStore) { canPop ->
+        canPopLocation.value = canPop
+      }
+    onDispose { unsubscribe() }
+  }
+  BackHandler(enabled = canPopLocation.value || navigationStack.size > 1) {
+    if (RouterLocationRegistry.pop(stateStore)) return@BackHandler
     scope.launch(jsDispatcher) {
       try {
         engine.getRouter().pop()

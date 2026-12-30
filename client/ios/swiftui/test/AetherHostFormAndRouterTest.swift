@@ -2471,4 +2471,91 @@ extension AetherHostTests {
       store.getState(key: "delta_key") == "applied_first"
     }
   }
+
+  func testRouterReplaceAndSameRouteLocationStack() throws {
+    func waitUntil(_ label: String, timeout: TimeInterval = 5.0, _ predicate: () -> Bool) {
+      let deadline = Date().addingTimeInterval(timeout)
+      while !predicate() && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.005)
+      }
+      XCTAssertTrue(predicate(), "Timed out waiting for \(label)")
+    }
+    let store = StateStore()
+    store.setRouteTrusted(trusted: true)
+    let engine = AotEngine(stateStore: store, layoutCache: nil)
+    let trust = RouteTrust(isTrusted: true, currentRoute: "/viewer?keep=1&drop=2#init")
+    RouteTrustRegistry.shared.register(trust, for: store)
+    defer { RouteTrustRegistry.shared.unregister(store) }
+
+    let script = """
+      const init = Aether.router.location();
+      Aether.write('loc_init', init.pathname + '|' + init.search + '|' + init.hash);
+      globalThis.__pops = [];
+      Aether.router.onLocationChange(function(loc, info) {
+        if (info.source === 'pop') {
+          globalThis.__pops.push(loc.search + loc.hash + ':' + JSON.stringify(loc.state));
+          Aether.write('loc_pops', globalThis.__pops.join('|'));
+        }
+      });
+      Aether.router.pushLocation({ query: { drop: null, model: 'a.glb' }, hash: 's=1', state: { navId: 1 }, title: 'Model A' });
+      Aether.router.pushLocation({ state: { navId: 1 } });
+      Aether.router.replaceLocation({ hash: '' });
+      Aether.router.pushLocation({ state: { navId: 2 }, title: 'Model B' });
+      """
+    let data = engine.evaluateScriptSandboxedInRowScope(
+      script: script, namespaceId: "loc-test", isTrusted: true, allowedRpc: [], rowScope: Data())
+    let resp = try ClientScriptExecutionResponse(serializedBytes: data)
+    XCTAssertEqual(store.getState(key: "loc_init"), "/viewer|?keep=1&drop=2|#init")
+    let ctx = PluginCallContext(engine: engine, trust: trust, stateStore: store, namespace: "loc-test")
+    for call in resp.pluginCalls {
+      AetherUXSdk.dispatchNativePluginCall(call: call, context: ctx)
+    }
+    XCTAssertEqual(RouterLocationRegistry.shared.depth(for: store), 3)
+    XCTAssertTrue(RouterLocationRegistry.shared.canPop(for: store))
+    XCTAssertTrue(RouterLocationRegistry.shared.pop(for: store))
+    XCTAssertTrue(RouterLocationRegistry.shared.pop(for: store))
+    XCTAssertFalse(RouterLocationRegistry.shared.canPop(for: store))
+    XCTAssertFalse(RouterLocationRegistry.shared.pop(for: store))
+    waitUntil("location pop events delivered") {
+      store.getState(key: "loc_pops")?.contains("null") == true
+    }
+    XCTAssertEqual(
+      store.getState(key: "loc_pops"),
+      "?keep=1&model=a.glb:{\"navId\":1}|?keep=1&drop=2#init:null")
+
+    let rData = engine.evaluateScriptSandboxedInRowScope(
+      script: "Aether.router.replace('/next', { transition: 'fade' });",
+      namespaceId: "loc-test", isTrusted: true, allowedRpc: [], rowScope: Data())
+    let rResp = try ClientScriptExecutionResponse(serializedBytes: rData)
+    XCTAssertEqual(rResp.pluginCalls.count, 1)
+    if case .routerReplace(let req)? = rResp.pluginCalls[0].request {
+      XCTAssertEqual(req.path, "/next")
+    } else {
+      XCTFail("expected .routerReplace")
+    }
+
+    // Same-path clear bumps epoch so Boa re-seeds and re-subscribes.
+    RouterLocationRegistry.shared.clear(for: store)
+    XCTAssertFalse(RouterLocationRegistry.shared.canPop(for: store))
+    let rcData = engine.evaluateScriptSandboxedInRowScope(
+      script: "Aether.write('re_h', Aether.router.location().hash); Aether.router.pushLocation({ hash: '#z' });",
+      namespaceId: "loc-test", isTrusted: true, allowedRpc: [], rowScope: Data())
+    let rcResp = try ClientScriptExecutionResponse(serializedBytes: rcData)
+    XCTAssertEqual(store.getState(key: "re_h"), "#init")
+    XCTAssertTrue(rcResp.pluginCalls.contains { if case .routerLocationSubscribe? = $0.request { return true }; return false })
+
+    // Untrusted updateLocation never stores title on the stack.
+    let uTrust = RouteTrust(isTrusted: false, currentRoute: "/viewer")
+    RouteTrustRegistry.shared.register(uTrust, for: store)
+    var upd = ClientPluginCall.RouterUpdateLocationRequest()
+    upd.hash = "#spoof"
+    upd.hasTitle = true
+    upd.title = "Spoof"
+    var uCall = ClientPluginCall()
+    uCall.request = .routerUpdateLocation(upd)
+    AetherUXSdk.dispatchNativePluginCall(
+      call: uCall,
+      context: PluginCallContext(engine: engine, trust: uTrust, stateStore: store, namespace: "loc-u"))
+    XCTAssertEqual(RouterLocationRegistry.shared.current(for: store)?.hasTitle, false)
+  }
 }

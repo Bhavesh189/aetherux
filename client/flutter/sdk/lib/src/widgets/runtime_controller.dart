@@ -1417,11 +1417,14 @@ final class RuntimeController extends ChangeNotifier {
     if (isTrusted != null) {
       stateStore.isRouteTrusted = isTrusted;
     }
+    actionDispatcher.clearLocationStack();
     if (routePath != null && routePath.isNotEmpty) {
       _currentPath = routePath;
       actionDispatcher
         ..currentRoutePath = routePath
         ..knownRoutes.add(routePath);
+    } else if (_currentPath.isNotEmpty) {
+      actionDispatcher.currentRoutePath = _currentPath;
     }
     if (_currentPath.isNotEmpty) {
       _registeredRouteBytes[_currentPath] = bytes;
@@ -1491,6 +1494,7 @@ final class RuntimeController extends ChangeNotifier {
     _formFieldDrafts.clear();
     _activeDialogRequest = null;
     _titleOverride = null;
+    actionDispatcher.initialRouteTitle = title;
     _exitingNodeHandles.clear();
 
     _setNativeStateQuiet('sys.platform', 'flutter');

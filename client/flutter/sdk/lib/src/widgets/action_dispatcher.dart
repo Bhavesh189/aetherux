@@ -517,7 +517,17 @@ final class ActionDispatcher {
   String currentOrigin = 'https://aether.local';
 
   /// Active route path used to scope untrusted resource invalidations.
-  String currentRoutePath = '/';
+  String _currentRoutePath = '/';
+  String get currentRoutePath => _currentRoutePath;
+  set currentRoutePath(String value) {
+    _currentRoutePath = value;
+    if (!_disposed && !stateStore.isDisposed && value.isNotEmpty) {
+      stateStore.setStringQuiet('_aether_loc_route', value);
+    }
+  }
+
+  /// Initial route title seeded by [RuntimeController] when applying a layout.
+  String initialRouteTitle = '';
 
   /// Registered in-page route patterns for `isKnownInPageRoute`.
   Set<String> knownRoutes = <String>{'/'};
@@ -549,6 +559,18 @@ final class ActionDispatcher {
   SseClientFactory? sseClientFactory;
 
   final Map<String, SseClient> _sseSubscriptions = <String, SseClient>{};
+  final List<_RouterLocationEntry> _locationStack = <_RouterLocationEntry>[];
+  final Map<String, String> _locationSubscribers = <String, String>{};
+  int _locationEpoch = 0;
+
+  /// Notifies host widgets (`PopScope`) when the same-route location stack can pop.
+  final ValueNotifier<bool> canPopLocation = ValueNotifier<bool>(false);
+
+  static const int _maxLocationStackDepth = 200;
+  static const int _maxLocationPathnameBytes = 16 * 1024;
+  static const int _maxLocationSearchBytes = 64 * 1024;
+  static const int _maxLocationHashBytes = 64 * 1024;
+  static const int _maxLocationTitleBytes = 4 * 1024;
 
   /// Number of active script-owned `Aether.subscribe()` streams.
   int get activeSseSubscriptionCount => _sseSubscriptions.length;
@@ -832,6 +854,9 @@ final class ActionDispatcher {
       fetch.cancel();
     }
     _activeFetches.clear();
+    _locationStack.clear();
+    _locationSubscribers.clear();
+    canPopLocation.dispose();
   }
 
   /// Dispatches [action] originating from [nodeKey] (for debounce/throttle/`once`
@@ -1541,16 +1566,25 @@ final class ActionDispatcher {
     bool isTrusted,
     BuildContext? context,
   ) async {
-    if (p.historyDelta < 0 && routerPtr != 0) {
-      if (isMcpAppGuest) {
+    if (p.historyDelta < 0) {
+      var remaining = -p.historyDelta;
+      while (remaining > 0 && popLocation()) {
+        remaining--;
+      }
+      if (remaining == 0) {
         return;
       }
-      var popped = false;
-      for (var i = 0; i < -p.historyDelta; i++) {
-        popped = core.c_aether_router_pop(routerPtr) != 0 || popped;
-      }
-      if (popped) {
-        _drainRouterCommands();
+      if (routerPtr != 0) {
+        if (isMcpAppGuest) {
+          return;
+        }
+        var popped = false;
+        for (var i = 0; i < remaining; i++) {
+          popped = core.c_aether_router_pop(routerPtr) != 0 || popped;
+        }
+        if (popped) {
+          _drainRouterCommands();
+        }
       }
       return;
     }
@@ -4332,6 +4366,9 @@ final class ActionDispatcher {
           );
         }
       case 3: // GoBack
+        if (popLocation()) {
+          break;
+        }
         if (routerPtr != 0 && core.c_aether_router_pop(routerPtr) != 0) {
           _drainRouterCommands();
         }
@@ -4397,6 +4434,37 @@ final class ActionDispatcher {
         );
       case 24: // HttpAbort
         _handleHttpAbortPlugin(call);
+      case 25: // RouterReplace
+        final path = call.path ?? '';
+        if (path.isNotEmpty) {
+          await _handleNavigate(
+            NavigateCommandPayload(
+              screenId: path,
+              replace: true,
+              historyDelta: 0,
+              prefetchStrategy: 0,
+              transition: call.transition ?? 0,
+            ),
+            Uint8List(0),
+            isTrusted,
+            context,
+          );
+        }
+      case 26: // RouterUpdateLocation
+        _handleRouterUpdateLocationPlugin(call, isTrusted: isTrusted);
+      case 27: // RouterLocationSubscribe
+        final subId = call.locationSubscriptionId ?? '';
+        if (!_disposed &&
+            !stateStore.isDisposed &&
+            subId.isNotEmpty &&
+            call.callbackId.isNotEmpty) {
+          _locationSubscribers[subId] = call.callbackId;
+        }
+      case 28: // RouterLocationUnsubscribe
+        final subId = call.locationSubscriptionId ?? '';
+        if (subId.isNotEmpty) {
+          _locationSubscribers.remove(subId);
+        }
     }
   }
 
@@ -5121,4 +5189,189 @@ final class ActionDispatcher {
       unawaited(client.dispose());
     }
   }
+
+  /// Current depth of the per-route same-route location stack (for tests/hosts).
+  int get locationStackDepth => _locationStack.length;
+
+  /// Clears the per-route same-route location stack and listeners on route change.
+  void clearLocationStack() {
+    _locationStack.clear();
+    _locationSubscribers.clear();
+    _locationEpoch++;
+    if (!_disposed && !stateStore.isDisposed) {
+      stateStore.setStringQuiet('_aether_loc_epoch', '$_locationEpoch');
+    }
+    if (!_disposed && canPopLocation.value) {
+      canPopLocation.value = false;
+    }
+  }
+
+  static String _truncateUtf8(String value, int maxBytes) {
+    final bytes = utf8.encode(value);
+    if (bytes.length <= maxBytes) {
+      return value;
+    }
+    var end = maxBytes;
+    while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+      end--;
+    }
+    return utf8.decode(bytes.sublist(0, end), allowMalformed: true);
+  }
+
+  static (String, String, String) _parseLocationRoute(String raw) {
+    final hIdx = raw.indexOf('#');
+    final hash = hIdx >= 0 && hIdx + 1 < raw.length
+        ? _truncateUtf8(raw.substring(hIdx), _maxLocationHashBytes)
+        : '';
+    final beforeHash = hIdx >= 0 ? raw.substring(0, hIdx) : raw;
+    final qIdx = beforeHash.indexOf('?');
+    final search = qIdx >= 0 && qIdx + 1 < beforeHash.length
+        ? _truncateUtf8(beforeHash.substring(qIdx), _maxLocationSearchBytes)
+        : '';
+    final pathname = _truncateUtf8(
+      qIdx >= 0 ? beforeHash.substring(0, qIdx) : beforeHash,
+      _maxLocationPathnameBytes,
+    );
+    return (pathname, search, hash);
+  }
+
+  void _handleRouterUpdateLocationPlugin(
+    ClientPluginCall call, {
+    required bool isTrusted,
+  }) {
+    if (_disposed || stateStore.isDisposed) {
+      return;
+    }
+    final rawSearch = call.locationSearch ?? '';
+    final rawHash = call.locationHash ?? '';
+    final normSearch = rawSearch == '?' ? '' : rawSearch;
+    final normHash = rawHash == '#' ? '' : rawHash;
+    final rawState = call.locationStateJson ?? 'null';
+    final normState = rawState.isEmpty ? 'null' : rawState;
+    final allowTitle = isTrusted && !isMcpAppGuest;
+    final effHasTitle = allowTitle && (call.locationHasTitle ?? false);
+    final effTitle = effHasTitle ? (call.locationTitle ?? '') : '';
+    final replace = call.locationReplace ?? false;
+    if ((normSearch.isNotEmpty && !normSearch.startsWith('?')) ||
+        (normHash.isNotEmpty && !normHash.startsWith('#')) ||
+        utf8.encode(normSearch).length > _maxLocationSearchBytes ||
+        utf8.encode(normHash).length > _maxLocationHashBytes ||
+        utf8.encode(normState).length > _maxHostInvokeValueBytes ||
+        (effHasTitle &&
+            utf8.encode(effTitle).length > _maxLocationTitleBytes)) {
+      return;
+    }
+    if (_locationStack.isEmpty) {
+      final seedRoute = _currentRoutePath.isNotEmpty
+          ? _currentRoutePath
+          : (stateStore.getString('_aether_loc_route') ??
+                stateStore.getString('sys.active_route') ??
+                '');
+      final (pathname, search, hash) = _parseLocationRoute(seedRoute);
+      final initHasTitle = allowTitle && initialRouteTitle.isNotEmpty;
+      _locationStack.add(
+        _RouterLocationEntry(
+          pathname: pathname,
+          search: search,
+          hash: hash,
+          stateJson: 'null',
+          hasTitle: initHasTitle,
+          title: initHasTitle ? initialRouteTitle : '',
+          allowTitle: initHasTitle,
+        ),
+      );
+    }
+    final top = _locationStack.last;
+    if (!replace &&
+        top.search == normSearch &&
+        top.hash == normHash &&
+        top.stateJson == normState) {
+      return;
+    }
+    final inheritTitle =
+        allowTitle && !effHasTitle && top.allowTitle && top.hasTitle;
+    final entry = _RouterLocationEntry(
+      pathname: top.pathname,
+      search: normSearch,
+      hash: normHash,
+      stateJson: normState,
+      hasTitle: effHasTitle || inheritTitle,
+      title: effHasTitle ? effTitle : (inheritTitle ? top.title : ''),
+      allowTitle: effHasTitle || inheritTitle,
+    );
+    if (replace) {
+      _locationStack[_locationStack.length - 1] = entry;
+    } else {
+      if (_locationStack.length >= _maxLocationStackDepth) {
+        _locationStack.removeAt(0);
+      }
+      _locationStack.add(entry);
+    }
+    if (effHasTitle && (!top.hasTitle || top.title != effTitle)) {
+      onTitleChanged?.call(effTitle);
+    }
+    final canPop = _locationStack.length > 1;
+    if (!_disposed && canPopLocation.value != canPop) {
+      canPopLocation.value = canPop;
+    }
+  }
+
+  /// Pops the top same-route location entry when depth > 1 and notifies Boa.
+  bool popLocation() {
+    if (_disposed || stateStore.isDisposed || _locationStack.length <= 1) {
+      return false;
+    }
+    final popped = _locationStack.removeLast();
+    final prev = _locationStack.last;
+    final canPop = _locationStack.length > 1;
+    if (canPopLocation.value != canPop) {
+      canPopLocation.value = canPop;
+    }
+    if (prev.allowTitle &&
+        prev.hasTitle &&
+        stateStore.isRouteTrusted &&
+        !isMcpAppGuest &&
+        (!popped.hasTitle || prev.title != popped.title)) {
+      onTitleChanged?.call(prev.title);
+    }
+    final envelope = jsonEncode(<String, Object>{
+      'kind': 'pop',
+      'pathname': prev.pathname,
+      'search': prev.search,
+      'hash': prev.hash,
+      'stateJson': prev.stateJson,
+      'hasTitle': prev.hasTitle && prev.allowTitle,
+      'title': prev.allowTitle ? prev.title : '',
+      'source': 'pop',
+      'depth': _locationStack.length,
+    });
+    for (final cbId in _locationSubscribers.values.toList()) {
+      if (!_disposed && !stateStore.isDisposed && cbId.isNotEmpty) {
+        unawaited(
+          _resolvePluginResult(ClientPluginResult.http(cbId, 200, envelope)),
+        );
+      }
+    }
+    return true;
+  }
+}
+
+final class _RouterLocationEntry {
+  const _RouterLocationEntry({
+    required this.pathname,
+    required this.search,
+    required this.hash,
+    required this.stateJson,
+    required this.hasTitle,
+    required this.title,
+    this.allowTitle = false,
+  });
+
+  final String pathname;
+  final String search;
+  final String hash;
+  final String stateJson;
+  final bool hasTitle;
+  final String title;
+  final bool allowTitle;
 }
