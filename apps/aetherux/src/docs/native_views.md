@@ -192,6 +192,58 @@ const [selectedPoint, setSelectedPoint] = useState("");
     [Stream live A2UI surfaces](a2ui) and
     [Configure the server](server#mcp-app-embeds).
 
+## Package host functions
+
+A native view package may also declare an optional `host_functions` map in
+`aether_native_view.json` so apps call imperative package APIs via
+`await Aether.host(id, args)` without writing `src/host_functions/` glue:
+
+```json
+{
+  "host_functions": {
+    "threeLive.readCamera": {
+      "description": "Reads camera pose from a mounted <ThreeLive> view.",
+      "allowUntrusted": false,
+      "platforms": ["web", "android", "ios"],
+      "params": {"viewId": {"type": "string"}}
+    }
+  }
+}
+```
+
+*   **Namespace & collision rules**: Every ID must begin with `<namespace>.`
+    (camelCase of the unscoped package name by default, or
+    `host_functions_namespace`). The `aether.*` prefix is reserved, and
+    cross-package ID collisions fail the build.
+*   **Trusted by default**: `allowUntrusted` defaults to `false`; untrusted
+    routes and MCP App guests are rejected with `SecurityError`.
+*   **Auto-registration & codegen**: `aether_native_views.d.ts` emits
+    `<Component>HostFunctions` and `<Component>HostFunctionId`. Native
+    harnesses call optional `register_host_functions` symbols on Android, iOS,
+    macOS, and Flutter (`registerAllNativeViewHostFunctions(controller)`) before
+    `AppHostFunctions.registerAll` so app overrides win. On Web, full pages
+    emit deduplicated `<script src="..." defer>` tags for staged
+    `web.host_functions` scripts after the runtime and before
+    `src/host_functions/web.ts`, so routes without the view element still
+    register package host functions and app overrides win. Older client binaries
+    without a function resolve `undefined` without breaking
+    `client_versions.json`.
+*   **`@aether/three-live` (pinned engine `2.0.1`)**: Auto-registers
+    `threeLive.readCamera`, `threeLive.getBounds`, `threeLive.capturePhoto`
+    (stores image in `Aether.blobs` / `AetherBlobRegistry`; `options.mimeType`
+    applies on Web while Android and iOS encode PNG `image/png`;
+    `onPhotoCaptured` also carries optional `blobId`), `threeLive.activateAR`
+    (idempotent activation), `threeLive.exportModel` (`"glb"` or `"usdz"`),
+    `threeLive.encodeSceneLink`, and `threeLive.decodeSceneLink` (raw DEFLATE +
+    unpadded base64url `#s=z:` format with a `128 KiB` encode cap and `256 KiB`
+    streaming decode cap). All seven are trusted-only (`allowUntrusted: false`),
+    and view lookups are weakly scoped per owning `StateStore`. Under pinned
+    `three-live` `v2.0.1`, `cameraControls`, `minCameraOrbit`, and
+    `maxCameraOrbit` are reactive on all three platforms, while
+    `shadowIntensity` and `shadowSoftness` are reactive on Web only (native
+    awaits the `three-live` `v2.1+` SDK bump). `screenSpaceContactShadows*`
+    props are declared for `three-live` `v2.1+` (no-op on pinned `v2.0.1`).
+
 ## What's next
 
 *   Invoke typed host callbacks without custom UI in

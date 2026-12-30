@@ -1814,6 +1814,209 @@ class FirstPartyPackagesTest(unittest.TestCase):
     ):
       self.assertIn(needle, problems)
 
+  def test_host_functions_validation_collisions_and_codegen(self):
+    base = {
+        "name": "@aether/three-live",
+        "version": "2.0.1",
+        "contract": "^3",
+        "component": "ThreeLive",
+        "capabilities": {"camera": {"props": []}},
+        "android": {
+            "sources": ["android/*.kt"],
+            "register": "dev.ex.registerThreeLive",
+            "register_host_functions": "dev.ex.registerThreeLiveHostFunctions",
+        },
+        "ios": {
+            "sources": ["ios/*.swift"],
+            "register": "registerThreeLive",
+            "register_host_functions": "registerThreeLiveHostFunctions",
+        },
+    }
+    ok = dict(
+        base,
+        host_functions={
+            "threeLive.readCamera": {
+                "description": "Reads camera pose.",
+                "platforms": ["web", "android", "ios"],
+                "params": {"viewId": {"type": "string"}},
+                "returns": {"type": "object", "properties": {"orbit": "string"}},
+            },
+            "threeLive.activateAR": {
+                "capability": "camera",
+                "allowUntrusted": False,
+                "platforms": ["web"],
+            },
+        },
+    )
+    self.assertEqual(nvp.validate_manifest(ok), [])
+
+    bad = dict(
+        base,
+        host_functions={
+            "aether.hack": {},
+            "other.fn": {},
+            "threeLive..bad": {},
+            "noDot": {},
+            "threeLive.badSpec": {
+                "allowUntrusted": "yes",
+                "capability": "unknown_cap",
+                "platforms": ["web", "web"],
+                "extra": 1,
+                "params": {"1bad": "string"},
+                "returns": 42,
+            },
+        },
+    )
+    problems = "\n".join(nvp.validate_manifest(bad))
+    for needle in (
+        "'aether.*' prefix is reserved",
+        "must start with package namespace 'threeLive.'",
+        "invalid host function id",
+        "allowUntrusted: must be a boolean",
+        "not declared in manifest 'capabilities'",
+        "duplicate platform entries",
+        "unknown field 'extra'",
+        "invalid parameter name",
+        "returns: must be a type string or schema object",
+    ):
+      self.assertIn(needle, problems)
+
+    bad_ns = dict(base, host_functions_namespace="aether", host_functions={})
+    self.assertIn("reserved", "\n".join(nvp.validate_manifest(bad_ns)))
+
+    bad_sym = dict(
+        base,
+        android={
+            "sources": ["a.kt"],
+            "register": "r",
+            "register_host_functions": "foo(); evil()",
+        },
+    )
+    self.assertIn("valid symbol", "\n".join(nvp.validate_manifest(bad_sym)))
+    for malformed in ("foo..bar", "foo.", ".foo", "1bad"):
+      self.assertIn(
+          "valid symbol",
+          "\n".join(
+              nvp.validate_manifest(
+                  dict(
+                      base,
+                      android={
+                          "sources": ["a.kt"],
+                          "register": "r",
+                          "register_host_functions": malformed,
+                      },
+                  )
+              )
+          ),
+          malformed,
+      )
+
+    # Case-insensitive AETHER.foo and AETHER namespace are rejected.
+    self.assertTrue(
+        nvp.validate_manifest(dict(base, host_functions={"AETHER.foo": {}}))
+    )
+    self.assertTrue(
+        nvp.validate_manifest(
+            dict(base, host_functions_namespace="AETHER", host_functions={})
+        )
+    )
+
+    # web.host_functions rejects traversal, absolute paths, and backslashes.
+    for bad_whf in ("../evil.js", "/etc/passwd", "\\evil.js", "web\\host.js"):
+      self.assertIn(
+          "web.host_functions",
+          "\n".join(
+              nvp.validate_manifest(
+                  dict(
+                      base,
+                      web={"entry": "web/web.html", "host_functions": bad_whf},
+                  )
+              )
+          ),
+          bad_whf,
+      )
+
+    # Flutter register_host_functions rejects path traversal and malformed package URIs.
+    for bad_dart in (
+        "a/../../evil.dart:fn",
+        "../evil.dart:fn",
+        "/abs/evil.dart:fn",
+        "a\\evil.dart:fn",
+        "package:foo/../bar.dart:fn",
+        "package:foo:fn",
+    ):
+      self.assertIn(
+          "flutter.register_host_functions",
+          "\n".join(
+              nvp.validate_manifest(
+                  dict(
+                      base,
+                      flutter={
+                          "sources": ["flutter/v.dart"],
+                          "register": "registerV",
+                          "register_host_functions": bad_dart,
+                      },
+                  )
+              )
+          ),
+          bad_dart,
+      )
+
+    pkg_a = nvp.Package(
+        name="@acme/alpha",
+        version="1.0.0",
+        component="Alpha",
+        root="/tmp/a",
+        manifest={
+            "name": "@acme/alpha",
+            "version": "1.0.0",
+            "contract": "^3",
+            "component": "Alpha",
+            "host_functions_namespace": "shared",
+            "host_functions": {"shared.ping": {}},
+        },
+        source={"path": "./a"},
+    )
+    pkg_b = nvp.Package(
+        name="@acme/beta",
+        version="1.0.0",
+        component="Beta",
+        root="/tmp/b",
+        manifest={
+            "name": "@acme/beta",
+            "version": "1.0.0",
+            "contract": "^3",
+            "component": "Beta",
+            "host_functions_namespace": "shared",
+            "host_functions": {"shared.ping": {}},
+        },
+        source={"path": "./b"},
+    )
+    with self.assertRaisesRegex(nvp.PackageError, "shared.ping"):
+      nvp._check_unique([pkg_a, pkg_b])
+
+    pkg = nvp.Package(
+        name="@aether/three-live",
+        version="2.0.1",
+        component="ThreeLive",
+        root="/tmp/tl",
+        manifest=ok,
+        source={"first_party": "^2.0"},
+    )
+    kt = nvp.kotlin_registry([pkg])
+    self.assertIn("import dev.ex.registerThreeLiveHostFunctions", kt)
+    self.assertIn("registerThreeLiveHostFunctions()", kt)
+    swift = nvp.swift_registry([pkg])
+    self.assertIn("registerThreeLiveHostFunctions()", swift)
+    dts = nvp.typescript_declarations([pkg])
+    self.assertIn("export interface ThreeLiveHostFunctions", dts)
+    self.assertIn('"threeLive.readCamera"', dts)
+    self.assertIn("export type ThreeLiveHostFunctionId", dts)
+    stamp = nvp.stamp_data([pkg], "android", "v1")
+    self.assertIn("threeLive.readCamera", stamp["host_functions"])
+    self.assertNotIn("threeLive.activateAR", stamp["host_functions"])
+    self.assertFalse(stamp["host_functions"]["threeLive.readCamera"]["allowUntrusted"])
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -516,4 +516,328 @@ class ThreeLiveHostedBackendTest {
     override fun getInputStream(): InputStream =
       ByteArrayInputStream(responseBody.toByteArray(Charsets.UTF_8))
   }
+
+  @Test
+  fun hostFunctionsRegisterTrustedOnlyAndIsolateByStateStore() {
+    val expected =
+      listOf(
+        "threeLive.readCamera",
+        "threeLive.getBounds",
+        "threeLive.capturePhoto",
+        "threeLive.activateAR",
+        "threeLive.exportModel",
+        "threeLive.encodeSceneLink",
+        "threeLive.decodeSceneLink",
+      )
+    for (id in expected) {
+      assertThat(com.google.aetherux.render.HostFunctionRegistry.isRegistered(id)).isTrue()
+      assertThat(com.google.aetherux.render.HostFunctionRegistry.isCallable(id, isTrusted = false))
+        .isFalse()
+      assertThat(com.google.aetherux.render.HostFunctionRegistry.isCallable(id, isTrusted = true))
+        .isTrue()
+    }
+
+    val storeA = com.google.aetherux.render.StateStore()
+    val storeB = com.google.aetherux.render.StateStore()
+    ThreeLiveViewRegistry.clear()
+    try {
+      val handleA =
+        object : ThreeLiveViewHandle {
+          override val viewId = "main"
+          override val appContext: Context? = RuntimeEnvironment.getApplication()
+          override fun readCamera() = mapOf("orbit" to "10deg 80deg 2m")
+          override fun getBounds(meshes: Set<String>?) = mapOf("radius" to 1.0)
+          override fun capturePhoto(
+            optionsJson: String,
+            store: com.google.aetherux.render.StateStore,
+            onDone: (Result<Map<String, Any?>>) -> Unit,
+          ) = onDone(Result.success(mapOf("blobId" to "blob_x")))
+          override fun activateAR() = mapOf("supported" to false)
+          override fun currentGlbBytes(): ByteArray? = null
+        }
+      val handleA2 =
+        object : ThreeLiveViewHandle by handleA {
+          override val viewId = "aux"
+        }
+      ThreeLiveViewRegistry.register(storeA, handleA)
+      assertThat(ThreeLiveViewRegistry.resolve(storeA, null)).isSameInstanceAs(handleA)
+      assertThrows(IllegalStateException::class.java) {
+        ThreeLiveViewRegistry.resolve(storeB, null)
+      }
+      assertThrows(IllegalStateException::class.java) {
+        ThreeLiveViewRegistry.resolve(storeB, "main")
+      }
+      ThreeLiveViewRegistry.register(storeA, handleA2)
+      assertThrows(IllegalStateException::class.java) {
+        ThreeLiveViewRegistry.resolve(storeA, null)
+      }
+      assertThat(ThreeLiveViewRegistry.resolve(storeA, "aux")).isSameInstanceAs(handleA2)
+      ThreeLiveViewRegistry.unregister(storeA, handleA)
+      ThreeLiveViewRegistry.unregister(storeA, handleA2)
+      assertThrows(IllegalStateException::class.java) {
+        ThreeLiveViewRegistry.resolve(storeA, null)
+      }
+    } finally {
+      ThreeLiveViewRegistry.clear()
+      storeA.close()
+      storeB.close()
+    }
+  }
+
+  @Test
+  fun sceneLinkCodecMatchesRustVectorAndRejectsBombs() {
+    val sample = "scene.add(new THREE.Mesh());"
+    val enc = ThreeLiveSceneLinkCodec.encode(sample)
+    val param = enc["param"] as String
+    assertThat(param).startsWith("s=z:")
+    assertThat(ThreeLiveSceneLinkCodec.decode(enc["hash"] as String)["code"]).isEqualTo(sample)
+    assertThat(
+        ThreeLiveSceneLinkCodec.decode("#s=z:K05OzUvVS0xJ0chLLVcI8QhyddXzTS3O0NDUtAYA")["code"]
+      )
+      .isEqualTo(sample)
+
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.encode("x".repeat(128 * 1024 + 1))
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.decode("s=z:bad+char/pad=")
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.decode("s=v2:AAAA")
+    }
+    val deflater = java.util.zip.Deflater(java.util.zip.Deflater.BEST_COMPRESSION, true)
+    val raw = ByteArray(300 * 1024) { 'A'.code.toByte() }
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16 * 1024)
+    deflater.setInput(raw)
+    deflater.finish()
+    while (!deflater.finished()) {
+      val n = deflater.deflate(buf)
+      if (n > 0) out.write(buf, 0, n)
+    }
+    deflater.end()
+    val bombB64 =
+      android.util.Base64.encodeToString(
+        out.toByteArray(),
+        android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+      )
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.decode("s=z:$bombB64")
+    }
+
+    // Empty string and non-ASCII UTF-8 round-trip.
+    val emptyEnc = ThreeLiveSceneLinkCodec.encode("")
+    assertThat(ThreeLiveSceneLinkCodec.decode(emptyEnc["payload"] as String)["code"]).isEqualTo("")
+    val unicode = "// café 日本語 🚀"
+    val unicodeEnc = ThreeLiveSceneLinkCodec.encode(unicode)
+    assertThat(ThreeLiveSceneLinkCodec.decode(unicodeEnc["param"] as String)["code"])
+      .isEqualTo(unicode)
+
+    // Invalid UTF-8 payload rejected.
+    val badUtf8Def = java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, true)
+    val badUtf8Out = ByteArrayOutputStream()
+    badUtf8Def.setInput(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x80.toByte()))
+    badUtf8Def.finish()
+    while (!badUtf8Def.finished()) {
+      val n = badUtf8Def.deflate(buf)
+      if (n > 0) badUtf8Out.write(buf, 0, n)
+    }
+    badUtf8Def.end()
+    val badUtf8B64 =
+      android.util.Base64.encodeToString(
+        badUtf8Out.toByteArray(),
+        android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+      )
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.decode("s=z:$badUtf8B64")
+    }
+
+    // Truncated DEFLATE payload rejected.
+    val truncated =
+      android.util.Base64.encodeToString(
+        byteArrayOf(0x78.toByte(), 0x9C.toByte(), 0x05.toByte()),
+        android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+      )
+    assertThrows(IllegalArgumentException::class.java) {
+      ThreeLiveSceneLinkCodec.decode("s=z:$truncated")
+    }
+
+    // parseMeshesArg validation.
+    assertThat(parseMeshesArg(null)).isNull()
+    assertThat(parseMeshesArg("  ")).isNull()
+    assertThat(parseMeshesArg("[]")).isNull()
+    assertThat(parseMeshesArg("""["Chair","Table"]""")).containsExactly("Chair", "Table")
+    assertThrows(IllegalArgumentException::class.java) { parseMeshesArg("Chair") }
+    assertThrows(IllegalArgumentException::class.java) { parseMeshesArg("[1, 2]") }
+  }
+
+  @Test
+  fun hostFunctionHandlersExecuteEndToEndAndRespectRawArgsAndOverrides() {
+    val handlers = createThreeLiveHostFunctions()
+    fun invoke(
+      id: String,
+      store: com.google.aetherux.render.StateStore? = null,
+      args: Map<String, String> = emptyMap(),
+      rawArgsJson: String = "",
+    ): Result<com.google.aetherux.render.HostFunctionReply?> {
+      val latch = java.util.concurrent.CountDownLatch(1)
+      var outcome: Result<com.google.aetherux.render.HostFunctionReply?>? = null
+      val call =
+        com.google.aetherux.render.HostFunctionCall(
+          functionId = id,
+          instanceId = "",
+          args = args,
+          payload = ByteArray(0),
+          payloadType = "",
+          stateStore = store,
+          rawArgsJson = rawArgsJson,
+        )
+      handlers.getValue(id).invoke(call) { r ->
+        outcome = r
+        latch.countDown()
+      }
+      assertThat(latch.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue()
+      return outcome!!
+    }
+
+    // encodeSceneLink / decodeSceneLink with rawArgsJson type checking.
+    val encRes =
+      invoke(
+        "threeLive.encodeSceneLink",
+        args = mapOf("code" to "const x = 1;"),
+        rawArgsJson = """{"code":"const x = 1;"}""",
+      )
+    val encObj = MiniJson.parseObjectOrNull(encRes.getOrThrow()!!.resultJson!!)!!
+    val decRes =
+      invoke(
+        "threeLive.decodeSceneLink",
+        args = mapOf("payload" to (encObj["hash"] as String)),
+        rawArgsJson = MiniJson.stringify(mapOf("payload" to encObj["hash"])),
+      )
+    assertThat(MiniJson.parseObjectOrNull(decRes.getOrThrow()!!.resultJson!!)!!["code"])
+      .isEqualTo("const x = 1;")
+    assertThat(
+        invoke(
+          "threeLive.encodeSceneLink",
+          args = mapOf("code" to "null"),
+          rawArgsJson = """{"code":null}""",
+        ).exceptionOrNull()?.message
+      )
+      .contains("TypeError")
+    assertThat(
+        invoke(
+          "threeLive.encodeSceneLink",
+          args = mapOf("code" to "123"),
+          rawArgsJson = """{"code":123}""",
+        ).exceptionOrNull()?.message
+      )
+      .contains("TypeError")
+    assertThat(
+        invoke(
+          "threeLive.decodeSceneLink",
+          args = mapOf("payload" to "42"),
+          rawArgsJson = """{"payload":42}""",
+        ).exceptionOrNull()?.message
+      )
+      .contains("TypeError")
+
+    val store = com.google.aetherux.render.StateStore()
+    ThreeLiveViewRegistry.clear()
+    try {
+      // Missing view fails cleanly.
+      assertThat(invoke("threeLive.readCamera", store = store).exceptionOrNull()?.message)
+        .contains("No mounted")
+      assertThat(
+          invoke(
+            "threeLive.exportModel",
+            store = store,
+            args = mapOf("format" to "obj"),
+            rawArgsJson = """{"format":"obj"}""",
+          ).exceptionOrNull()?.message
+        )
+        .contains("glb")
+
+      var seenMeshes: Set<String>? = setOf("UNSET")
+      val handle =
+        object : ThreeLiveViewHandle {
+          override val viewId = "main"
+          override val appContext: Context? = RuntimeEnvironment.getApplication()
+          override fun readCamera() = mapOf("orbit" to "10deg 80deg 2m", "fovDeg" to 30.0)
+          override fun getBounds(meshes: Set<String>?): Map<String, Any?> {
+            seenMeshes = meshes
+            return mapOf("radius" to 2.5)
+          }
+          override fun capturePhoto(
+            optionsJson: String,
+            store: com.google.aetherux.render.StateStore,
+            onDone: (Result<Map<String, Any?>>) -> Unit,
+          ) = onDone(Result.success(mapOf("blobId" to "blob_test", "options" to optionsJson)))
+          override fun activateAR() = mapOf("supported" to true, "activated" to true)
+          override fun currentGlbBytes(): ByteArray? = byteArrayOf(0x67, 0x6C, 0x54, 0x46)
+        }
+      ThreeLiveViewRegistry.register(store, handle)
+
+      // { viewId: null } and { meshes: null } are treated as omitted (not string "null").
+      val cam = invoke("threeLive.readCamera", store = store, rawArgsJson = """{"viewId":null}""")
+      assertThat(cam.getOrThrow()!!.resultJson).contains("10deg 80deg 2m")
+      assertThat(
+          invoke("threeLive.readCamera", store = store, rawArgsJson = """{"viewId":99}""")
+            .exceptionOrNull()?.message
+        )
+        .contains("TypeError")
+      val bnd =
+        invoke(
+          "threeLive.getBounds",
+          store = store,
+          rawArgsJson = """{"viewId":null,"meshes":null}""",
+        )
+      assertThat(bnd.getOrThrow()!!.resultJson).contains("2.5")
+      assertThat(seenMeshes).isNull()
+      assertThat(
+          invoke("threeLive.getBounds", store = store, rawArgsJson = """{"meshes":[123]}""")
+            .exceptionOrNull()?.message
+        )
+        .contains("TypeError")
+      assertThat(invoke("threeLive.activateAR", store = store).getOrThrow()!!.resultJson)
+        .contains("\"activated\":true")
+      val exp =
+        invoke(
+          "threeLive.exportModel",
+          store = store,
+          rawArgsJson = """{"format":"glb","viewId":null}""",
+        )
+      val expObj = MiniJson.parseObjectOrNull(exp.getOrThrow()!!.resultJson!!)!!
+      assertThat(expObj["mimeType"]).isEqualTo("model/gltf-binary")
+      assertThat((expObj["byteLength"] as Number).toInt()).isEqualTo(4)
+
+      // Ambiguous view lookup fails when two handles are registered.
+      val second = object : ThreeLiveViewHandle by handle { override val viewId = "aux" }
+      ThreeLiveViewRegistry.register(store, second)
+      assertThat(invoke("threeLive.readCamera", store = store).exceptionOrNull()?.message)
+        .contains("pass viewId")
+
+      // App-authored override is preserved when registerThreeLiveHostFunctions() runs again.
+      val sentinel = byteArrayOf(7, 8, 9)
+      com.google.aetherux.render.HostFunctionRegistry.register("threeLive.readCamera") { sentinel }
+      registerThreeLiveHostFunctions()
+      val got =
+        com.google.aetherux.render.HostFunctionRegistry.invoke(
+          com.google.aetherux.render.HostFunctionCall(
+            "threeLive.readCamera",
+            "",
+            emptyMap(),
+            ByteArray(0),
+            "",
+          ),
+          isTrusted = true,
+        )
+      assertThat(got).isSameInstanceAs(sentinel)
+    } finally {
+      com.google.aetherux.render.HostFunctionRegistry.unregister("threeLive.readCamera")
+      registerThreeLiveHostFunctions()
+      ThreeLiveViewRegistry.clear()
+      com.google.aetherux.render.AetherBlobRegistry.releaseAll(store)
+      store.close()
+    }
+  }
 }

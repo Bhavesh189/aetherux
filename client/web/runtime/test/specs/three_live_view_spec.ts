@@ -1110,4 +1110,325 @@ describeDom('three-live web view: element choice and plugin loading', () => {
     expect(raceEl.hasAttribute('scenesrc')).toBe(false);
     expect(clearScene).toHaveBeenCalledTimes(1);
   });
+
+  it('forwards newly reactive shadow/orbit/cameraControls and contact shadow props', async () => {
+    const {win} = await boot(
+      '<ae-three-live id="v1" camera-controls="true" min-camera-orbit="" ' +
+        'max-camera-orbit="" shadow-intensity="0" shadow-softness="0.5" ' +
+        'screen-space-contact-shadows="off" ' +
+        'screen-space-contact-shadow-distance="" ' +
+        'screen-space-contact-shadow-intensity=""></ae-three-live>',
+    );
+    const el = win.document.getElementById('v1');
+    const flush = async () => {
+      for (let i = 0; i < 4; i++)
+        await new Promise<void>((r) => win.setTimeout(r, 0));
+    };
+    el.setAttribute('shadowintensity', '0.85');
+    el.setAttribute('shadowsoftness', '0.2');
+    el.setAttribute('mincameraorbit', 'auto 10deg 1m');
+    el.setAttribute('maxcameraorbit', 'auto 170deg 20m');
+    el.setAttribute('cameracontrols', 'false');
+    el.setAttribute('screenspacecontactshadows', 'on');
+    el.setAttribute('screenspacecontactshadowdistance', '0.45');
+    el.setAttribute('screenspacecontactshadowintensity', '0.7');
+    await flush();
+    expect(el.getAttribute('shadow-intensity')).toBe('0.85');
+    expect(el.getAttribute('shadow-softness')).toBe('0.2');
+    expect(el.getAttribute('min-camera-orbit')).toBe('auto 10deg 1m');
+    expect(el.getAttribute('max-camera-orbit')).toBe('auto 170deg 20m');
+    expect(el.hasAttribute('camera-controls')).toBe(false);
+    expect(el.getAttribute('screen-space-contact-shadows')).toBe('on');
+    expect(el.getAttribute('screen-space-contact-shadow-distance')).toBe('0.45');
+    expect(el.getAttribute('screen-space-contact-shadow-intensity')).toBe('0.7');
+
+    el.setAttribute('screenspacecontactshadows', 'off');
+    await flush();
+    expect(el.hasAttribute('screen-space-contact-shadows')).toBe(false);
+  });
+
+  it('auto-registers threeLive.* host functions with trust gating, view lookup, blobs, and scene-link codec', async () => {
+    const registry = new Map<string, {fn: any; opts: any}>();
+    let trusted = true;
+    const blobs = new Map<string, Blob>();
+    let blobSeq = 0;
+    const {win} = await boot(
+      '<ae-three-live id="a" data-ae-capabilities="all" camera-lens-shift="0.1"></ae-three-live>',
+      'https://aether.example/studio',
+      (w) => {
+        w.TextEncoder = TextEncoder;
+        w.CompressionStream = (globalThis as any).CompressionStream;
+        w.DecompressionStream = (globalThis as any).DecompressionStream;
+        w.Blob = Blob;
+        w.URL.createObjectURL = () => 'blob:fallback';
+        w.Aether = {
+          isCurrentRouteTrusted: () => trusted,
+          host: {
+            register: (id: string, fn: any, opts: any) => {
+              registry.set(id, {fn, opts});
+            },
+            isRegistered: (id: string) => registry.has(id),
+          },
+          blobs: {
+            register: async (blob: Blob, opts?: any) => {
+              const id = `blob_${++blobSeq}`;
+              blobs.set(id, blob);
+              return {
+                blobId: id,
+                mimeType: opts?.mimeType || blob.type,
+                byteLength: blob.size,
+                name: opts?.name || '',
+              };
+            },
+            url: async (id: string) => `blob:managed/${id}`,
+          },
+        };
+      },
+    );
+
+    const expectedIds = [
+      'threeLive.readCamera',
+      'threeLive.getBounds',
+      'threeLive.capturePhoto',
+      'threeLive.activateAR',
+      'threeLive.exportModel',
+      'threeLive.encodeSceneLink',
+      'threeLive.decodeSceneLink',
+    ];
+    for (const id of expectedIds) {
+      expect(registry.has(id)).toBe(true);
+      expect(registry.get(id)!.opts).toEqual({allowUntrusted: false});
+    }
+    const call = (id: string, args: any = {}) =>
+      registry.get(id)!.fn({functionId: id, args});
+    const expectReject = async (p: Promise<any>, re: RegExp) => {
+      try {
+        await p;
+        fail(`Expected rejection matching ${re}`);
+      } catch (e: any) {
+        expect(String(e?.message || e?.name || e)).toMatch(re);
+      }
+    };
+
+    const el = win.document.getElementById('a');
+    el.getCameraOrbit = () => ({theta: Math.PI / 4, phi: Math.PI / 2, radius: 5});
+    el.getCameraTarget = () => ({x: 1, y: 2, z: 3});
+    el.getFieldOfView = () => 35;
+    el.getNavigationMode = () => 'orbit';
+    el.viewer = {
+      camera: {fov: 40},
+      bounds: {min: [-1, 0, -2], max: [3, 4, 2]},
+      meshes: [
+        {name: 'Chair', bounds: {min: [0, 0, 0], max: [1, 2, 1]}, object3d: {visible: true}},
+      ],
+    };
+    el.toBlob = async () => new Blob([new Uint8Array([1, 2, 3, 4])], {type: 'image/png'});
+    el.activateAR = async () => ({mode: 'webxr', status: 'session-started'});
+    el.exportScene = async () => new Blob([new Uint8Array([0x67, 0x6c, 0x54, 0x46])], {type: 'model/gltf-binary'});
+    el.dispatchEvent(new win.CustomEvent('load', {
+      detail: {model: {gltf: {asset: {extras: {threeLive: {title: 'Room'}}}}}},
+    }));
+
+    const cam = await call('threeLive.readCamera');
+    expect(cam.orbit).toBe('45deg 90deg 5m');
+    expect(cam.target).toBe('1.0000m 2.0000m 3.0000m');
+    expect(cam.fovDeg).toBe(40);
+    expect(cam.lensShift).toBe(0.1);
+    expect(cam.navigationMode).toBe('orbit');
+    expect(cam.sceneThreeLive).toEqual({title: 'Room'});
+
+    const fullBounds = await call('threeLive.getBounds');
+    expect(fullBounds.min).toEqual([-1, 0, -2]);
+    expect(fullBounds.max).toEqual([3, 4, 2]);
+    expect(fullBounds.size).toEqual([4, 4, 4]);
+    expect(fullBounds.center).toEqual([1, 2, 0]);
+
+    const chairBounds = await call('threeLive.getBounds', {meshes: ['Chair']});
+    expect(chairBounds.size).toEqual([1, 2, 1]);
+
+    const photo = await call('threeLive.capturePhoto', {options: {scale: 1}});
+    expect(photo.blobId).toMatch(/^blob_/);
+    expect(photo.byteLength).toBe(4);
+    expect(photo.mimeType).toBe('image/png');
+    expect(photo.visibleNames).toEqual(['Chair']);
+
+    const ar = await call('threeLive.activateAR');
+    expect(ar).toEqual({supported: true, activated: true, mode: 'webxr', status: 'session-started'});
+
+    const exported = await call('threeLive.exportModel', {format: 'glb'});
+    expect(exported.mimeType).toBe('model/gltf-binary');
+    expect(exported.byteLength).toBe(4);
+
+    await expectReject(call('threeLive.exportModel', {format: 'obj'}), /glb/);
+
+    // Scene-link codec matches three-live compiler/src/scene_link.rs (raw DEFLATE + unpadded base64url).
+    const sample = 'scene.add(new THREE.Mesh());';
+    const enc = await call('threeLive.encodeSceneLink', {code: sample});
+    expect(enc.param.startsWith('s=z:')).toBe(true);
+    expect(enc.hash).toBe('#' + enc.param);
+    const dec = await call('threeLive.decodeSceneLink', {payload: enc.hash});
+    expect(dec).toEqual({code: sample, byteLength: sample.length});
+    const decRustVec = await call('threeLive.decodeSceneLink', {
+      payload: '#s=z:K05OzUvVS0xJ0chLLVcI8QhyddXzTS3O0NDUtAYA',
+    });
+    expect(decRustVec.code).toBe(sample);
+
+    // Reject oversized encode (>128 KiB), invalid base64url, and decompression bombs (>256 KiB).
+    await expectReject(
+      call('threeLive.encodeSceneLink', {code: 'x'.repeat(128 * 1024 + 1)}),
+      /at most/,
+    );
+    await expectReject(
+      call('threeLive.decodeSceneLink', {payload: 's=z:not+valid/b64='}),
+      /base64url/,
+    );
+    const zlib = require('zlib');
+    const bomb = zlib
+      .deflateRawSync(Buffer.alloc(300 * 1024, 0x41))
+      .toString('base64url');
+    await expectReject(
+      call('threeLive.decodeSceneLink', {payload: 's=z:' + bomb}),
+      /exceeds maximum size/,
+    );
+
+    // Ambiguous multiple views require viewId.
+    const second = win.document.createElement('ae-three-live');
+    second.id = 'b';
+    win.document.body.appendChild(second);
+    for (let i = 0; i < 8; i++)
+      await new Promise<void>((r) => win.setTimeout(r, 0));
+    await expectReject(call('threeLive.readCamera'), /pass viewId/);
+    const camA = await call('threeLive.readCamera', {viewId: 'a'});
+    expect(camA.orbit).toBe('45deg 90deg 5m');
+
+    // Untrusted route is rejected.
+    trusted = false;
+    await expectReject(
+      call('threeLive.encodeSceneLink', {code: '1'}),
+      /SecurityError/,
+    );
+    trusted = true;
+
+    // MCP App guest is rejected.
+    win.Aether.mcpApp = {isActive: true};
+    await expectReject(
+      call('threeLive.encodeSceneLink', {code: '1'}),
+      /SecurityError/,
+    );
+    win.Aether.mcpApp = {isActive: false};
+
+    // Fail-closed when isCurrentRouteTrusted is missing.
+    const savedTrustFn = win.Aether.isCurrentRouteTrusted;
+    delete win.Aether.isCurrentRouteTrusted;
+    await expectReject(
+      call('threeLive.encodeSceneLink', {code: '1'}),
+      /SecurityError/,
+    );
+    win.Aether.isCurrentRouteTrusted = savedTrustFn;
+
+    // Negative theta normalizes into [0, 360).
+    el.getCameraOrbit = () => ({theta: -Math.PI / 2, phi: Math.PI / 2, radius: 5});
+    const camNeg = await call('threeLive.readCamera', {viewId: 'a'});
+    expect(camNeg.orbit).toBe('270deg 90deg 5m');
+
+    // Empty string, invalid UTF-8, UTF-8 byte cap, and truncated DEFLATE (zero unhandledrejection).
+    const emptyEnc = await call('threeLive.encodeSceneLink', {code: ''});
+    expect(await call('threeLive.decodeSceneLink', {payload: emptyEnc.payload})).toEqual({
+      code: '',
+      byteLength: 0,
+    });
+    const badUtf8 = zlib.deflateRawSync(Buffer.from([0xff, 0xfe, 0x80])).toString('base64url');
+    await expectReject(call('threeLive.decodeSceneLink', {payload: 's=z:' + badUtf8}), /.+/);
+    // 100k 3-byte UTF-8 chars = 300k bytes > 256 KiB even though .length < 256 KiB.
+    await expectReject(
+      call('threeLive.decodeSceneLink', {payload: 's=z:' + 'あ'.repeat(100_000)}),
+      /exceeds maximum size/,
+    );
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const trunc = Buffer.from([0x78, 0x9c, 0x05]).toString('base64url');
+      await expectReject(call('threeLive.decodeSceneLink', {payload: 's=z:' + trunc}), /.+/);
+      await new Promise<void>((r) => setTimeout(r, 20));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+
+    // exportModel USDZ via exportUSDZ and via prepareUSDZ (rejecting non-blob: URLs).
+    el.exportUSDZ = async () => new Blob([new Uint8Array([0x50, 0x4b])], {type: 'model/vnd.usdz+zip'});
+    const usdzDirect = await call('threeLive.exportModel', {viewId: 'a', format: 'usdz'});
+    expect(usdzDirect.mimeType).toBe('model/vnd.usdz+zip');
+    expect(usdzDirect.byteLength).toBe(2);
+    delete el.exportUSDZ;
+    el.prepareUSDZ = async () => 'https://evil.example/steal.usdz';
+    await expectReject(
+      call('threeLive.exportModel', {viewId: 'a', format: 'usdz'}),
+      /No loaded scene/,
+    );
+    const revoked: string[] = [];
+    win.URL.revokeObjectURL = (u: string) => revoked.push(u);
+    win.fetch = async () => ({
+      ok: true,
+      blob: async () => new Blob([new Uint8Array([1, 2, 3])], {type: 'model/vnd.usdz+zip'}),
+    });
+    el.prepareUSDZ = async () => 'blob:https://aether.example/u1';
+    const usdzPrep = await call('threeLive.exportModel', {viewId: 'a', format: 'usdz'});
+    expect(usdzPrep.byteLength).toBe(3);
+    expect(revoked).toEqual(['blob:https://aether.example/u1']);
+
+    // Reactive onPhotoCaptured emits blobId when trusted.
+    let capturedDetail: any = null;
+    el.setAttribute('ae-on-photo-captured', 'h_photo');
+    win.Aether.executeAction = (hash: string, _node: any, ev: any) => {
+      if (hash === 'h_photo') capturedDetail = ev;
+    };
+    el.setAttribute('data-photo-capture-revision', '1');
+    for (let i = 0; i < 12; i++)
+      await new Promise<void>((r) => win.setTimeout(r, 0));
+    expect(capturedDetail?.blobId).toMatch(/^blob_/);
+    expect(capturedDetail?.filePath).toMatch(/^blob:managed\//);
+
+    // capturePhoto fails cleanly when Aether.blobs is absent.
+    const savedBlobs = win.Aether.blobs;
+    delete win.Aether.blobs;
+    await expectReject(
+      call('threeLive.capturePhoto', {viewId: 'a'}),
+      /requires Aether\.blobs/,
+    );
+    win.Aether.blobs = savedBlobs;
+
+    // App-authored override is preserved across aether:boot.
+    const customOverride = async () => ({custom: true});
+    registry.set('threeLive.readCamera', {fn: customOverride, opts: {allowUntrusted: false}});
+    win.dispatchEvent(new win.CustomEvent('aether:boot'));
+    expect(registry.get('threeLive.readCamera')!.fn).toBe(customOverride);
+  });
+
+  it('safely registers threeLive.encodeSceneLink on a route with no <ae-three-live> element', async () => {
+    const registry = new Map<string, {fn: any; opts: any}>();
+    const {win} = await boot('<div>No 3D here</div>', 'https://aether.example/home', (w) => {
+      w.TextEncoder = TextEncoder;
+      w.CompressionStream = (globalThis as any).CompressionStream;
+      w.DecompressionStream = (globalThis as any).DecompressionStream;
+      w.Aether = {
+        isCurrentRouteTrusted: () => true,
+        host: {
+          register: (id: string, fn: any, opts: any) => registry.set(id, {fn, opts}),
+          isRegistered: (id: string) => registry.has(id),
+        },
+      };
+    });
+    expect(win.document.querySelector('three-live')).toBeNull();
+    const enc = await registry.get('threeLive.encodeSceneLink')!.fn({
+      functionId: 'threeLive.encodeSceneLink',
+      args: {code: 'hi'},
+    });
+    const dec = await registry.get('threeLive.decodeSceneLink')!.fn({
+      functionId: 'threeLive.decodeSceneLink',
+      args: {payload: enc.hash},
+    });
+    expect(dec.code).toBe('hi');
+  });
 });
