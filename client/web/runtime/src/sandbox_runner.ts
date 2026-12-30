@@ -456,6 +456,8 @@ function buildSandboxAetherContext(stateSnapshot) {
     replaceLocation: (opts) => locUpdate(opts, true),
     onLocationChange: (cb) => {
       if (typeof cb !== 'function') return () => {};
+      // Bound script-reachable listeners, matching the native subscriber cap.
+      if (locListeners.filter((l) => l.active).length >= 64) return () => {};
       const item = {fn: cb, active: true};
       locListeners.push(item);
       return () => { item.active = false; const i = locListeners.indexOf(item); if (i >= 0) locListeners.splice(i, 1); };

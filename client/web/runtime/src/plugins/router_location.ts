@@ -57,6 +57,7 @@ const MAX_HASH_BYTES = 64 * 1024;
 const MAX_STATE_BYTES = 256 * 1024;
 const MAX_TITLE_BYTES = 4 * 1024;
 const MAX_STACK_DEPTH = 200;
+const MAX_LISTENERS = 64;
 
 let nextRouteId = 1;
 const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
@@ -640,6 +641,8 @@ export function installRouterLocation(win: any, router: any): () => void {
     cb: (loc: RouterLocation, info: RouterLocationChangeInfo) => void,
   ): (() => void) => {
     if (typeof cb !== 'function') return () => {};
+    // Bound script-reachable listeners, matching the native subscriber cap.
+    if (listeners.filter((l) => l.active).length >= MAX_LISTENERS) return () => {};
     ensureCurrent();
     if (canUseBrowserHistory()) bind();
     const entry = {fn: cb, active: true};
