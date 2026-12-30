@@ -872,24 +872,36 @@ impl AstEvaluator {
                     (EvaluatedValue::Null, 1)
                 };
 
-                let ts_millis = match ts_val {
-                    EvaluatedValue::Number(n) => n as i64,
-                    EvaluatedValue::String(ref s) => {
-                        if let Ok(n) = s.parse::<i64>() {
-                            n
-                        } else {
-                            parse_iso_date_to_epoch_ms(s).unwrap_or_else(|| {
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0)
-                            })
-                        }
-                    }
-                    EvaluatedValue::Null => std::time::SystemTime::now()
+                let now_millis = || {
+                    std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0),
+                        .unwrap_or(0)
+                };
+                let ts_millis = match ts_val {
+                    EvaluatedValue::Number(n) => {
+                        let clipped = time_clip(n);
+                        if clipped.is_nan() {
+                            now_millis()
+                        } else {
+                            clipped as i64
+                        }
+                    }
+                    EvaluatedValue::String(ref s) => {
+                        if let Ok(n) = s.parse::<i64>() {
+                            let clipped = time_clip(n as f64);
+                            if clipped.is_nan() {
+                                now_millis()
+                            } else {
+                                n
+                            }
+                        } else {
+                            parse_iso_date_to_epoch_ms(s)
+                                .filter(|&ms| !time_clip(ms as f64).is_nan())
+                                .unwrap_or_else(now_millis)
+                        }
+                    }
+                    EvaluatedValue::Null => now_millis(),
                     _ => {
                         return Err(format!(
                             "Invalid timestamp argument for formatDateTime: {:?}",
