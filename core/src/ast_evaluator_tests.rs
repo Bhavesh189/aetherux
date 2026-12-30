@@ -854,6 +854,60 @@ mod tests {
     }
 
     #[test]
+    fn test_format_date_time_non_finite_falls_back_to_now() {
+        let state_store = Arc::new(StateStore::new());
+        let mut evaluator = AstEvaluator::new(state_store);
+
+        let before_year = {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            civil_from_days(secs / 86400).0
+        };
+        let dt_nan = json_to_proto_ast(&json!({
+            "callExpr": {
+                "function": "formatDateTime",
+                "args": [
+                    {
+                        "callExpr": {
+                            "function": "parseDate",
+                            "args": [{ "constExpr": { "stringValue": "not-a-date" } }]
+                        }
+                    },
+                    { "constExpr": { "stringValue": "iso" } }
+                ]
+            }
+        }));
+        let iso = evaluator.evaluate(&dt_nan).unwrap().coerce_to_string();
+        assert!(
+            !iso.starts_with("1970-01-01"),
+            "formatDateTime(NaN, 'iso') must fall back to current time, got {iso}"
+        );
+        let year: i64 = iso[..4].parse().expect("ISO year");
+        assert!(year >= before_year, "expected year >= {before_year}, got {iso}");
+
+        // Out-of-ECMA-TimeClip values (-1e20, 1e20, +/-Infinity) also fall back to now without panicking.
+        for bad in [-1e20_f64, 1e20_f64, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut arg = ProtoExpr::new();
+            arg.const_expr_mut().set_double_value(bad);
+            let mut preset = ProtoExpr::new();
+            preset.const_expr_mut().set_string_value("iso");
+            let mut dt_oob = ProtoExpr::new();
+            let mut call = dt_oob.call_expr_mut();
+            call.set_function("formatDateTime");
+            call.args_mut().push(arg);
+            call.args_mut().push(preset);
+            let oob_iso = evaluator.evaluate(&dt_oob).unwrap().coerce_to_string();
+            let oob_year: i64 = oob_iso[..4].parse().expect("ISO year");
+            assert!(
+                oob_year >= before_year && oob_year <= before_year + 1,
+                "formatDateTime({bad}, 'iso') must fall back to current time, got {oob_iso}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cached_matches_regex_and_iso_date_parsing() {
         let state_store = Arc::new(StateStore::new());
         let mut evaluator = AstEvaluator::new(state_store);
