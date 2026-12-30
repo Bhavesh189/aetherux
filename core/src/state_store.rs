@@ -114,6 +114,7 @@ pub struct StateStore {
     pub(crate) projected_entity_fields: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     pub(crate) refreshing_entity_bindings: std::sync::atomic::AtomicBool,
     pub(crate) derived_bindings: Mutex<Vec<DerivedBindingSpec>>,
+    pub(crate) written_derived_keys: Mutex<std::collections::HashSet<String>>,
     pub(crate) refreshing_derived_bindings: std::sync::atomic::AtomicBool,
     pub(crate) dirty_derived_keys: Mutex<Vec<String>>,
     /// `UIScreen.command_table`, as amended by `StatePatchOperation.command_key`
@@ -254,6 +255,7 @@ impl StateStore {
         let entities = std::mem::take(&mut *self.entity_bindings.lock_recover());
         let projected = std::mem::take(&mut *self.projected_entity_fields.lock_recover());
         let derived = std::mem::take(&mut *self.derived_bindings.lock_recover());
+        let written_derived = std::mem::take(&mut *self.written_derived_keys.lock_recover());
         let dirty_derived = std::mem::take(&mut *self.dirty_derived_keys.lock_recover());
         let ns_storage = std::mem::take(&mut *self.in_memory_namespace_storage.lock_recover());
         let mcp_guest = self.mcp_app_guest.lock_recover().take();
@@ -271,6 +273,7 @@ impl StateStore {
             entities,
             projected,
             derived,
+            written_derived,
             dirty_derived,
             ns_storage,
             mcp_guest,
@@ -365,6 +368,7 @@ impl StateStore {
             projected_entity_fields: Mutex::new(HashMap::new()),
             refreshing_entity_bindings: std::sync::atomic::AtomicBool::new(false),
             derived_bindings: Mutex::new(Vec::new()),
+            written_derived_keys: Mutex::new(std::collections::HashSet::new()),
             refreshing_derived_bindings: std::sync::atomic::AtomicBool::new(false),
             dirty_derived_keys: Mutex::new(Vec::new()),
             command_table: std::sync::RwLock::new(HashMap::new()),
@@ -1028,6 +1032,7 @@ impl StateStore {
         self.entity_bindings.lock_recover().clear();
         self.projected_entity_fields.lock_recover().clear();
         self.derived_bindings.lock_recover().clear();
+        self.written_derived_keys.lock_recover().clear();
         self.dirty_derived_keys.lock_recover().clear();
         let device_exps = self.device_experiments.read_recover().clone();
         let mut keys: Vec<String> = {

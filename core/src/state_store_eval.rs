@@ -712,9 +712,10 @@ impl StateStore {
 
     pub(crate) fn clear_derived_bindings(&self) {
         self.dirty_derived_keys.lock_recover().clear();
-        let prev = std::mem::take(&mut *self.derived_bindings.lock_recover());
-        for spec in prev {
-            self.remove_state_internal(spec.key, false);
+        self.derived_bindings.lock_recover().clear();
+        let prev_keys = std::mem::take(&mut *self.written_derived_keys.lock_recover());
+        for key in prev_keys {
+            self.remove_state_internal(key, false);
         }
     }
 
@@ -753,11 +754,24 @@ impl StateStore {
             eval_store.bind_persistent_storage(Some(cache), ns);
         }
         let mut evaluator = ast_evaluator::AstEvaluator::new(eval_store.clone());
+        let is_trusted = self.is_route_trusted();
 
         for spec in specs {
+            let Some(effective_key) =
+                gated_state_key_str(&spec.key, is_trusted, StateWriteSource::LayoutCommand)
+            else {
+                aether_warn!("StateWriteGate rejected derived binding key '{}'", spec.key);
+                continue;
+            };
             if let Ok(val) = evaluator.evaluate_view(spec.expr.as_view()) {
-                eval_store.set_evaluated_state_internal(spec.key.clone(), val.clone());
-                self.set_evaluated_state_internal(spec.key, val);
+                eval_store.set_evaluated_state_internal(effective_key.clone(), val.clone());
+                self.set_evaluated_state_internal(effective_key.clone(), val);
+                if !is_trusted
+                    && effective_key.starts_with(aether_common::constants::SECURITY_SANDBOX_PREFIX)
+                {
+                    self.record_sandbox_key(effective_key.clone());
+                }
+                self.written_derived_keys.lock_recover().insert(effective_key);
             }
         }
     }
@@ -1582,6 +1596,7 @@ impl StateStore {
             projected_entity_fields: Mutex::new(HashMap::new()),
             refreshing_entity_bindings: std::sync::atomic::AtomicBool::new(false),
             derived_bindings: Mutex::new(Vec::new()),
+            written_derived_keys: Mutex::new(std::collections::HashSet::new()),
             refreshing_derived_bindings: std::sync::atomic::AtomicBool::new(false),
             dirty_derived_keys: Mutex::new(Vec::new()),
             command_table: std::sync::RwLock::new(self.command_table.read_recover().clone()),
