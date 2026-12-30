@@ -174,6 +174,70 @@ programmatically on `ActionDispatcher` (not yet bridged from `bundle.bin` over C
 FFI), and `AbortSignal.timeout(ms)` is not yet wired because `TimerSet` is
 unimplemented on Flutter.
 
+### Secure storage and scoped `secretHeaders`
+
+For BYOK API keys and tokens, `Aether.secureStorage` provides a write-only store
+(`set`, `has`, and `remove` — deliberately omitting `get()` so scripts cannot
+read plaintext back). Only trusted, non-MCP-guest routes may call
+`Aether.secureStorage` or pass `secretHeaders` to `fetch()`.
+
+```ts
+await Aether.secureStorage?.set('openai', apiKey, {
+  allowedHosts: ['api.openai.com'],
+});
+const configured = await Aether.secureStorage?.has('openai');
+const res = await fetch('https://api.openai.com/v1/models', {
+  secretHeaders: [{ headerName: 'Authorization', secretKey: 'openai', prefix: 'Bearer ' }],
+});
+await Aether.secureStorage?.remove('openai');
+```
+
+*   **Keys, values, and hosts**: keys match `^[A-Za-z0-9._-]{1,64}$`; values are
+    non-empty printable ASCII (`0x20`–`0x7E`) strings up to `16 KiB` (rejecting
+    control characters and non-ASCII bytes); `allowedHosts` accepts `1`–`32`
+    exact hostnames (no wildcards `*`, schemes, paths, or ports; `::1` / `[::1]`
+    are normalized to `::1`). Secret values are never logged or included in
+    error messages.
+*   **Header injection**: raw `Authorization` and `Cookie` remain forbidden in
+    script-supplied `headers`. `secretHeaders` (up to `16` entries, unique RFC
+    9110 header tokens, optional `prefix` up to `128` bytes of printable ASCII
+    `0x20`–`0x7E`) may inject `Authorization` and custom headers (such as
+    `x-api-key` and `x-goog-api-key`), while still blocking `cookie`, `host`,
+    `origin`, `referer`, `set-cookie`, `set-cookie2`, `connection`,
+    `content-length`, `transfer-encoding`, `keep-alive`, `te`, `trailer`,
+    `upgrade`, `expect`, `proxy-*`, and `sec-*`. Any colliding script header is
+    stripped.
+*   **Transport & redirects**: injection requires an exact match against the
+    secret's `allowedHosts` over `https://` — or, on native clients, `http://`
+    strictly to loopback when `allow_loopback_http` is enabled on a host-owned
+    (non-session) route. On Web, loopback `http://` (`127.0.0.1`, `localhost`,
+    `[::1]`) is governed by browser mixed-content and origin rules rather than
+    native `sandbox.allow_loopback_http`. On Android, iOS, and Flutter, each 3xx
+    redirect strips an injected secret header unless the redirect target also
+    matches that secret's `allowedHosts` over an allowed scheme. On Web, because
+    browsers follow redirects transparently without stripping custom headers,
+    `fetch()` forces `redirect: 'error'` whenever `secretHeaders` is non-empty.
+*   **Platform storage & isolation**: iOS/macOS uses Keychain
+    (`kSecClassGenericPassword`,
+    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, with
+    `SecureStorageRegistry.shared.backend` for custom/test backends). Android
+    uses Android Keystore AES-256-GCM bound to the `(namespace, key)` slot via
+    AAD and stored in private `SharedPreferences` (with
+    `SecureStorageRegistry.backend` for custom/test backends). Both namespace
+    secrets by app/bundle ID and `sessionOrigin` so multi-origin `dev_host` apps
+    cannot access each other's secrets. Flutter requires installing a
+    `SecureStorageAdapter` (plus optional `secureStorageNamespace`, which also
+    disables loopback `http://` for secrets when non-empty) on
+    `RuntimeController` and fails closed when unconfigured. Web is opt-in via
+    `"web": { "plugins": { "secure_storage": true } }` (keeping default bundles
+    unchanged; when omitted, `Aether.secureStorage` is `undefined` and
+    `fetch(..., { secretHeaders })` calls native `window.fetch`, which silently
+    ignores `secretHeaders` without throwing or forcing `redirect: 'error'`).
+    Web stores entries in origin-namespaced `localStorage` for persistence
+    parity across restarts; browsers have no hardware-backed secret store
+    without a backend or passphrase, so Web relies on same-origin isolation,
+    CSP, strict `allowedHosts`, `redirect: 'error'`, and omitting `get()`.
+
 ### Script runtime ceilings and explicit-endpoint SSE
 
 Native runtimes (Android, iOS, Flutter) execute screen scripts inside an

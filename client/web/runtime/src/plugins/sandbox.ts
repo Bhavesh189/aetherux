@@ -35,6 +35,7 @@ import {
 export {SANDBOX_NODE_METHODS};
 
 const ROUTE_SCRIPTS_URL_PREFIX = '/_aether/scripts/routes/';
+const hasOwn = Object.prototype.hasOwnProperty;
 
 declare const SANDBOX_RUNNER_URL: string;
 function sandboxRunnerUrl(): string {
@@ -75,6 +76,7 @@ export interface SandboxResponse {
 
 interface HostRpcPayload {
   target?: string;
+  secretHeaders?: unknown;
   options?: {
     replace?: boolean;
     method?: string;
@@ -83,6 +85,7 @@ interface HostRpcPayload {
     timeoutMs?: number;
     maxBytes?: number;
     cache?: string;
+    secretHeaders?: unknown;
   };
   type?: string;
   text?: string;
@@ -633,6 +636,29 @@ export class IframeSandbox {
             break;
           }
           const MAX_TIMEOUT = 300_000;
+          const topSecretHeaders = hasOwn.call(p, 'secretHeaders')
+            ? p.secretHeaders
+            : undefined;
+          const optSecretHeaders =
+            opts && typeof opts === 'object' && hasOwn.call(opts, 'secretHeaders')
+              ? opts.secretHeaders
+              : undefined;
+          const hasNonEmptySecrets = (v: unknown): boolean =>
+            v !== undefined &&
+            v !== null &&
+            !(Array.isArray(v) && v.length === 0);
+          if (
+            hasNonEmptySecrets(topSecretHeaders) ||
+            hasNonEmptySecrets(optSecretHeaders)
+          ) {
+            postToGuest({
+              type: AE.IPC_FETCH_RESPONSE,
+              rpcId,
+              success: false,
+              error: 'SecurityError: secretHeaders are only allowed on trusted routes',
+            });
+            break;
+          }
           const MAX_BYTES_CAP = 256 * 1024;
           const MAX_RESPONSE_HEADERS = 128;
           const MAX_RESPONSE_HEADER_BYTES = 32 * 1024;

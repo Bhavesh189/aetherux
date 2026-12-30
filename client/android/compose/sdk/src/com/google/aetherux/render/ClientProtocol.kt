@@ -34,6 +34,9 @@ internal class UpbBinaryCursor(bytes: ByteArray) {
   val hasRemaining: Boolean
     get() = buf.hasRemaining()
 
+  val remaining: Int
+    get() = buf.remaining()
+
   fun readByte(): Int = buf.get().toInt() and 0xFF
 
   fun readBool(): Boolean = buf.get().toInt() != 0
@@ -1388,6 +1391,12 @@ data class ClientTimerSetRequest(val delayMs: Long = 0L)
 
 data class ClientTimerClearRequest(val timerId: String = "")
 
+data class ClientSecretHeaderRef(
+  val headerName: String = "",
+  val secretKey: String = "",
+  val prefix: String = "",
+)
+
 data class ClientHttpFetchRequest(
   val url: String = "",
   val method: String = "",
@@ -1397,7 +1406,21 @@ data class ClientHttpFetchRequest(
   val maxBytes: Int = 0,
   val requestId: String = "",
   val cacheMode: String = "",
+  val secretHeadersList: List<ClientSecretHeaderRef> = emptyList(),
 )
+
+data class ClientSecureStorageSetRequest(
+  val key: String = "",
+  val value: String = "",
+  val allowedHostsList: List<String> = emptyList(),
+) {
+  override fun toString(): String =
+    "ClientSecureStorageSetRequest(key=$key, value=<redacted>, allowedHostsList=$allowedHostsList)"
+}
+
+data class ClientSecureStorageHasRequest(val key: String = "")
+
+data class ClientSecureStorageRemoveRequest(val key: String = "")
 
 data class ClientHttpAbortRequest(val requestId: String = "")
 
@@ -1454,6 +1477,9 @@ class ClientPluginCall(
   private val _routerUpdateLocation: ClientRouterUpdateLocationRequest? = null,
   private val _routerLocationSubscribe: ClientRouterLocationSubscribeRequest? = null,
   private val _routerLocationUnsubscribe: ClientRouterLocationUnsubscribeRequest? = null,
+  private val _secureStorageSet: ClientSecureStorageSetRequest? = null,
+  private val _secureStorageHas: ClientSecureStorageHasRequest? = null,
+  private val _secureStorageRemove: ClientSecureStorageRemoveRequest? = null,
 ) {
   enum class RequestCase {
     ROUTER_PUSH,
@@ -1483,6 +1509,9 @@ class ClientPluginCall(
     SSE_UNSUBSCRIBE,
     HOST_INVOKE,
     HTTP_ABORT,
+    SECURE_STORAGE_SET,
+    SECURE_STORAGE_HAS,
+    SECURE_STORAGE_REMOVE,
     REQUEST_NOT_SET,
   }
 
@@ -1554,6 +1583,15 @@ class ClientPluginCall(
 
   val routerLocationUnsubscribe: ClientRouterLocationUnsubscribeRequest
     get() = _routerLocationUnsubscribe ?: ClientRouterLocationUnsubscribeRequest()
+
+  val secureStorageSet: ClientSecureStorageSetRequest
+    get() = _secureStorageSet ?: ClientSecureStorageSetRequest()
+
+  val secureStorageHas: ClientSecureStorageHasRequest
+    get() = _secureStorageHas ?: ClientSecureStorageHasRequest()
+
+  val secureStorageRemove: ClientSecureStorageRemoveRequest
+    get() = _secureStorageRemove ?: ClientSecureStorageRemoveRequest()
 
   companion object {
     val DEFAULT = ClientPluginCall()
@@ -1771,6 +1809,9 @@ internal object ClientProtocolDecoder {
   fun readStringList(c: UpbBinaryCursor): List<String> {
     val count = c.readInt()
     if (count <= 0) return emptyList()
+    if (count > c.remaining / 4) {
+      throw IllegalArgumentException("Cursor string list count exceeds remaining bytes")
+    }
     val list = ArrayList<String>(count)
     for (i in 0 until count) {
       list.add(c.readString())
@@ -2865,6 +2906,28 @@ internal object ClientProtocolDecoder {
               maxBytes = c.readInt(),
               requestId = c.readString(),
               cacheMode = c.readString(),
+              secretHeadersList =
+                run {
+                  val n = c.readInt()
+                  if (n < 0) {
+                    throw IllegalArgumentException("Cursor secret headers count is negative")
+                  }
+                  if (n == 0) emptyList()
+                  else {
+                    if (n > c.remaining / 12) {
+                      throw IllegalArgumentException(
+                        "Cursor secret headers count exceeds remaining bytes"
+                      )
+                    }
+                    List(n) {
+                      ClientSecretHeaderRef(
+                        headerName = c.readString(),
+                        secretKey = c.readString(),
+                        prefix = c.readString(),
+                      )
+                    }
+                  }
+                },
             ),
         )
       13 ->
@@ -2992,6 +3055,29 @@ internal object ClientProtocolDecoder {
           requestCase = ClientPluginCall.RequestCase.ROUTER_LOCATION_UNSUBSCRIBE,
           _routerLocationUnsubscribe =
             ClientRouterLocationUnsubscribeRequest(subscriptionId = c.readString()),
+        )
+      29 ->
+        ClientPluginCall(
+          callbackId = callbackId,
+          requestCase = ClientPluginCall.RequestCase.SECURE_STORAGE_SET,
+          _secureStorageSet =
+            ClientSecureStorageSetRequest(
+              key = c.readString(),
+              value = c.readString(),
+              allowedHostsList = readStringList(c),
+            ),
+        )
+      30 ->
+        ClientPluginCall(
+          callbackId = callbackId,
+          requestCase = ClientPluginCall.RequestCase.SECURE_STORAGE_HAS,
+          _secureStorageHas = ClientSecureStorageHasRequest(key = c.readString()),
+        )
+      31 ->
+        ClientPluginCall(
+          callbackId = callbackId,
+          requestCase = ClientPluginCall.RequestCase.SECURE_STORAGE_REMOVE,
+          _secureStorageRemove = ClientSecureStorageRemoveRequest(key = c.readString()),
         )
       else -> ClientPluginCall(callbackId = callbackId)
     }

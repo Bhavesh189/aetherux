@@ -530,6 +530,23 @@ private fun dispatchNativePluginCallWithDepth(
           resolvePluginOnJsThread(engine, pluginError(callbackId, initialDenial), scope)
           return
         }
+        if (req.secretHeadersList.isNotEmpty() && (!isTrusted || isGuest)) {
+          val msg = "SecurityError: secretHeaders are only allowed on trusted routes"
+          Log.w(msg)
+          resolvePluginOnJsThread(engine, pluginError(callbackId, msg), scope)
+          return
+        }
+        val allowLoopbackForSecrets =
+          isTrusted &&
+            !isGuest &&
+            viewportState?.sessionOrigin == null &&
+            (viewportState?.allowLoopbackHttp == true || RouteResolver.appPolicy.allowLoopbackHttp)
+        val secretNamespace =
+          if (req.secretHeadersList.isNotEmpty()) {
+            SecureStorageRegistry.namespace(context, viewportState?.sessionOrigin)
+          } else {
+            ""
+          }
         val effectiveTimeout =
           if (req.timeoutMs > 0) req.timeoutMs.coerceAtMost(MAX_FETCH_TIMEOUT_MS)
           else DEFAULT_FETCH_TIMEOUT_MS
@@ -547,6 +564,7 @@ private fun dispatchNativePluginCallWithDepth(
         }
         val job =
           scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val injectedSecretValues = ArrayList<String>()
             try {
               var currentUrl = resolvedUrl
               var currentMethod = req.method.ifEmpty { "GET" }.uppercase()
@@ -556,6 +574,150 @@ private fun dispatchNativePluginCallWithDepth(
               for ((k, v) in req.headersMap) {
                 if (!isForbiddenScriptRequestHeader(k)) {
                   currentHeaders[k] = v
+                }
+              }
+              val injectedSecretHeaders = HashMap<String, Set<String>>()
+              if (req.secretHeadersList.isNotEmpty()) {
+                if (req.secretHeadersList.size > SecureStorageRegistry.MAX_SECRET_HEADERS) {
+                  resolvePluginOnJsThread(
+                    engine,
+                    pluginError(
+                      callbackId,
+                      "fetch: secretHeaders exceeds maximum of ${SecureStorageRegistry.MAX_SECRET_HEADERS} entries",
+                    ),
+                    scope,
+                  )
+                  return@launch
+                }
+                val parsedInitial = URL(resolvedUrl)
+                val initialHost = parsedInitial.host.orEmpty()
+                val normalizedInitialHost = SecureStorageRegistry.normalizeHost(initialHost)
+                val initialSchemeOk =
+                  initialScheme == "https" ||
+                    (initialScheme == "http" &&
+                      allowLoopbackForSecrets &&
+                      isStrictLoopbackHost(initialHost))
+                if (!initialSchemeOk || normalizedInitialHost == null) {
+                  resolvePluginOnJsThread(
+                    engine,
+                    pluginError(
+                      callbackId,
+                      "SecurityError: secretHeaders require https (or allowlisted loopback http)",
+                    ),
+                    scope,
+                  )
+                  return@launch
+                }
+                val backend = SecureStorageRegistry.resolve(context)
+                for (ref in req.secretHeadersList) {
+                  if (!SecureStorageRegistry.isValidHeaderToken(ref.headerName)) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "fetch: secretHeaders headerName is not a valid HTTP header token",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  val lower = ref.headerName.lowercase()
+                  if (SecureStorageRegistry.isForbiddenSecretHeader(lower)) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "SecurityError: header '${ref.headerName}' may not be set via secretHeaders",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  if (injectedSecretHeaders.containsKey(lower)) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "fetch: duplicate secretHeaders entry '${ref.headerName}'",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  if (!SecureStorageRegistry.isValidKey(ref.secretKey)) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(callbackId, "fetch: secretHeaders secretKey is invalid"),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  if (
+                    ref.prefix.toByteArray(Charsets.UTF_8).size >
+                      SecureStorageRegistry.MAX_PREFIX_BYTES ||
+                      !SecureStorageRegistry.isPrintableAscii(ref.prefix)
+                  ) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "fetch: secretHeaders prefix must contain only printable ASCII characters (0x20-0x7E)",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  val entry =
+                    try {
+                      backend.get(secretNamespace, ref.secretKey)
+                    } catch (e: Exception) {
+                      resolvePluginOnJsThread(
+                        engine,
+                        pluginError(callbackId, "Failed to read secret '${ref.secretKey}'"),
+                        scope,
+                      )
+                      return@launch
+                    }
+                  if (entry == null) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "Secret '${ref.secretKey}' was not found in secure storage",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  val allowedSet = entry.allowedHosts.mapNotNull { SecureStorageRegistry.normalizeHost(it) }.toSet()
+                  if (normalizedInitialHost !in allowedSet) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "SecurityError: secret '${ref.secretKey}' is not allowed for host '$initialHost'",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  if (!SecureStorageRegistry.isPrintableAscii(entry.value)) {
+                    resolvePluginOnJsThread(
+                      engine,
+                      pluginError(
+                        callbackId,
+                        "Secret '${ref.secretKey}' contains invalid characters",
+                      ),
+                      scope,
+                    )
+                    return@launch
+                  }
+                  currentHeaders.keys.removeAll { it.trim().lowercase() == lower }
+                  val combined = ref.prefix + entry.value
+                  injectedSecretValues.add(combined)
+                  if (ref.prefix.isNotEmpty()) injectedSecretValues.add(entry.value)
+                  currentHeaders[ref.headerName] = combined
+                  injectedSecretHeaders[lower] = allowedSet
                 }
               }
               for (hop in 0..MAX_FETCH_REDIRECTS) {
@@ -580,8 +742,26 @@ private fun dispatchNativePluginCallWithDepth(
                 conn.readTimeout = remMs
                 var hasCacheControl = false
                 for ((k, v) in currentHeaders) {
-                  if (k.trim().equals("cache-control", ignoreCase = true)) hasCacheControl = true
-                  conn.setRequestProperty(k, v)
+                  val lowerK = k.trim().lowercase()
+                  if (lowerK == "cache-control") hasCacheControl = true
+                  try {
+                    conn.setRequestProperty(k, v)
+                  } catch (e: Exception) {
+                    conn.disconnect()
+                    if (!active.aborted) {
+                      val errMsg =
+                        if (injectedSecretHeaders.containsKey(lowerK)) {
+                          "fetch: failed to set secret header"
+                        } else {
+                          SecureStorageRegistry.redactSecrets(
+                            e.message ?: "fetch: failed to set header",
+                            injectedSecretValues,
+                          )
+                        }
+                      resolvePluginOnJsThread(engine, pluginError(callbackId, errMsg), scope)
+                    }
+                    return@launch
+                  }
                 }
                 if (cacheMode == "no-store" || cacheMode == "no-cache") {
                   conn.useCaches = false
@@ -621,8 +801,31 @@ private fun dispatchNativePluginCallWithDepth(
                         conn.disconnect()
                         active.conn = null
                         if (!sameHttpOrigin(parsedCurrent, parsedNext)) {
-                          currentHeaders.keys.removeAll {
-                            it.trim().lowercase() in crossOriginStrippedHeaders
+                          currentHeaders.keys.removeAll { key ->
+                            val lower = key.trim().lowercase()
+                            lower in crossOriginStrippedHeaders &&
+                              !injectedSecretHeaders.containsKey(lower)
+                          }
+                        }
+                        if (injectedSecretHeaders.isNotEmpty()) {
+                          val nextScheme = parsedNext.protocol.lowercase()
+                          val nextHost = parsedNext.host.orEmpty()
+                          val normNextHost = SecureStorageRegistry.normalizeHost(nextHost)
+                          val nextSchemeOk =
+                            nextScheme == "https" ||
+                              (nextScheme == "http" &&
+                                allowLoopbackForSecrets &&
+                                isStrictLoopbackHost(nextHost))
+                          val toStrip =
+                            injectedSecretHeaders.entries
+                              .filter { (_, allowedSet) ->
+                                !nextSchemeOk || normNextHost == null || normNextHost !in allowedSet
+                              }
+                              .map { it.key }
+                              .toSet()
+                          if (toStrip.isNotEmpty()) {
+                            currentHeaders.keys.removeAll { it.trim().lowercase() in toStrip }
+                            toStrip.forEach { injectedSecretHeaders.remove(it) }
                           }
                         }
                         if (parsedNext.protocol.equals("https", ignoreCase = true)) sawHttps = true
@@ -766,17 +969,19 @@ private fun dispatchNativePluginCallWithDepth(
               }
             } catch (e: java.net.SocketTimeoutException) {
               if (!active.aborted) {
-                resolvePluginOnJsThread(
-                  engine,
-                  pluginError(callbackId, "TimeoutError: ${e.message ?: "Request timed out"}"),
-                  scope,
-                )
+                val msg =
+                  SecureStorageRegistry.redactSecrets(
+                    "TimeoutError: ${e.message ?: "Request timed out"}",
+                    injectedSecretValues,
+                  )
+                resolvePluginOnJsThread(engine, pluginError(callbackId, msg), scope)
               }
             } catch (e: Exception) {
               if (!active.aborted) {
-                val msg =
+                val rawMsg =
                   if (active.timedOut) "TimeoutError: The operation timed out."
                   else e.message ?: "Network error"
+                val msg = SecureStorageRegistry.redactSecrets(rawMsg, injectedSecretValues)
                 resolvePluginOnJsThread(engine, pluginError(callbackId, msg), scope)
               }
             } finally {
@@ -1038,6 +1243,169 @@ private fun dispatchNativePluginCallWithDepth(
         val subId = call.sseUnsubscribe.subscriptionId
         if (subId.isNotEmpty()) {
           SseSubscriptionRegistry.remove(stateStore, subId)
+        }
+      }
+      ClientPluginCall.RequestCase.SECURE_STORAGE_SET -> {
+        val req = call.secureStorageSet
+        if (!isTrusted || McpAppGuestRegistry.isGuest(stateStore)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "SecurityError: Aether.secureStorage is only available on trusted routes",
+            ),
+            scope,
+          )
+          return
+        }
+        val key = req.key
+        val value = req.value
+        val rawHosts = req.allowedHostsList
+        if (!SecureStorageRegistry.isValidKey(key)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(callbackId, "Aether.secureStorage.set: key must match ^[A-Za-z0-9._-]{1,64}\$"),
+            scope,
+          )
+          return
+        }
+        val valueBytes = value.toByteArray(Charsets.UTF_8).size
+        if (valueBytes == 0 || valueBytes > SecureStorageRegistry.MAX_VALUE_BYTES) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "Aether.secureStorage.set: value must be 1 to ${SecureStorageRegistry.MAX_VALUE_BYTES} bytes",
+            ),
+            scope,
+          )
+          return
+        }
+        if (!SecureStorageRegistry.isPrintableAscii(value)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "Aether.secureStorage.set: value must contain only printable ASCII characters (0x20-0x7E)",
+            ),
+            scope,
+          )
+          return
+        }
+        if (rawHosts.isEmpty() || rawHosts.size > SecureStorageRegistry.MAX_ALLOWED_HOSTS) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "Aether.secureStorage.set: allowedHosts must contain 1 to ${SecureStorageRegistry.MAX_ALLOWED_HOSTS} exact hostnames",
+            ),
+            scope,
+          )
+          return
+        }
+        val hosts = LinkedHashSet<String>(rawHosts.size)
+        for (h in rawHosts) {
+          val norm = SecureStorageRegistry.normalizeHost(h)
+          if (norm == null) {
+            resolvePluginOnJsThread(
+              engine,
+              pluginError(
+                callbackId,
+                "Aether.secureStorage.set: allowedHosts entry must be an exact hostname without wildcards, schemes, paths, or ports",
+              ),
+              scope,
+            )
+            return
+          }
+          hosts.add(norm)
+        }
+        val ns = SecureStorageRegistry.namespace(context, viewportState?.sessionOrigin)
+        val entry = SecureStorageEntry(value = value, allowedHosts = hosts.toList())
+        scope.launch(Dispatchers.IO) {
+          try {
+            SecureStorageRegistry.resolve(context).set(ns, key, entry)
+            resolvePluginOnJsThread(engine, ClientPluginResult.http(callbackId, 200, ""), scope)
+          } catch (_: Exception) {
+            resolvePluginOnJsThread(
+              engine,
+              pluginError(callbackId, "Aether.secureStorage.set failed for key '$key'"),
+              scope,
+            )
+          }
+        }
+      }
+      ClientPluginCall.RequestCase.SECURE_STORAGE_HAS -> {
+        val key = call.secureStorageHas.key
+        if (!isTrusted || McpAppGuestRegistry.isGuest(stateStore)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "SecurityError: Aether.secureStorage is only available on trusted routes",
+            ),
+            scope,
+          )
+          return
+        }
+        if (!SecureStorageRegistry.isValidKey(key)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(callbackId, "Aether.secureStorage.has: key must match ^[A-Za-z0-9._-]{1,64}\$"),
+            scope,
+          )
+          return
+        }
+        val ns = SecureStorageRegistry.namespace(context, viewportState?.sessionOrigin)
+        scope.launch(Dispatchers.IO) {
+          try {
+            val present = SecureStorageRegistry.resolve(context).has(ns, key)
+            resolvePluginOnJsThread(
+              engine,
+              ClientPluginResult.http(callbackId, 200, if (present) "true" else "false"),
+              scope,
+            )
+          } catch (_: Exception) {
+            resolvePluginOnJsThread(
+              engine,
+              pluginError(callbackId, "Aether.secureStorage.has failed for key '$key'"),
+              scope,
+            )
+          }
+        }
+      }
+      ClientPluginCall.RequestCase.SECURE_STORAGE_REMOVE -> {
+        val key = call.secureStorageRemove.key
+        if (!isTrusted || McpAppGuestRegistry.isGuest(stateStore)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(
+              callbackId,
+              "SecurityError: Aether.secureStorage is only available on trusted routes",
+            ),
+            scope,
+          )
+          return
+        }
+        if (!SecureStorageRegistry.isValidKey(key)) {
+          resolvePluginOnJsThread(
+            engine,
+            pluginError(callbackId, "Aether.secureStorage.remove: key must match ^[A-Za-z0-9._-]{1,64}\$"),
+            scope,
+          )
+          return
+        }
+        val ns = SecureStorageRegistry.namespace(context, viewportState?.sessionOrigin)
+        scope.launch(Dispatchers.IO) {
+          try {
+            SecureStorageRegistry.resolve(context).remove(ns, key)
+            resolvePluginOnJsThread(engine, ClientPluginResult.http(callbackId, 200, ""), scope)
+          } catch (_: Exception) {
+            resolvePluginOnJsThread(
+              engine,
+              pluginError(callbackId, "Aether.secureStorage.remove failed for key '$key'"),
+              scope,
+            )
+          }
         }
       }
       ClientPluginCall.RequestCase.HOST_INVOKE -> {
